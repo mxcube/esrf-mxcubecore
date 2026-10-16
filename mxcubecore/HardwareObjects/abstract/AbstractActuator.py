@@ -71,6 +71,13 @@ class AbstractActuator(HardwareObject):
             Emitted by ``force_emit_signals``
     """
 
+    class HOConfig(HardwareObject.HOConfig):
+        actuator_name: str | None = None
+        read_only: bool | None = None
+        # type depends on the actuator (float, bool, enum name...)
+        default_value: Any = None
+        default_limits: tuple | list | str | None = (None, None)
+
     __metaclass__ = abc.ABCMeta
 
     unit = None
