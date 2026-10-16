@@ -187,7 +187,7 @@ def load_from_yaml(
     note = ""
     if not msg0:
         try:
-            config = configuration.pop("configuration", {})
+            config = configuration.pop("configuration", None) or {}
             # Set configuration with non-object properties.
             result._config = result.HOConfig(**config)
         except Exception:
