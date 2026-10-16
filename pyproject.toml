@@ -54,6 +54,9 @@ dependencies = [
     "redis>=4.6.0,<8.0.0",
 ]
 
+[project.scripts]
+mxcubecore-check-config = "mxcubecore.config_check:main"
+
 [project.optional-dependencies]
 pyicat-plus = ["pyicat-plus==3.0.2"]
 murko = ["pyzmq>=26.0.0,<28.0.0"]
