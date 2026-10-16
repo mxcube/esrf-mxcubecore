@@ -69,3 +69,4 @@ class ISPYBCollectionParameters(BaseModel):
     mono_stripe: str
     number_of_rows: Optional[int] = 0
     number_of_columns: Optional[int] = 0
+    experiment_type: str = ""
