@@ -425,11 +425,14 @@ class QueueSerializer:
         }
         pt = node.acquisitions[0].path_template
         parameters["path"] = pt.directory
+        # As collected (the prefix may come from a template)
+        parameters["prefix"] = pt.get_prefix()
+        parameters["run_number"] = pt.run_number
         parameters["subdir"] = os.path.join(
             *parameters["path"].split(HWR.beamline.session.raw_data_folder_name)[1:]
         ).lstrip("/")
         parameters["fileName"] = pt.get_image_file_name().replace(
-            "%" + ("%sd" % str(pt.precision)), int(pt.precision) * "#"
+            "%" + ("0%sd" % str(pt.precision)), int(pt.precision) * "#"
         )
         parameters["fullPath"] = os.path.join(
             parameters["path"], parameters["fileName"]
