@@ -420,7 +420,6 @@ class QueueSerializer:
         )
 
     def _handle_task_node(self, sample_node, node) -> TaskNodeModel:
-        
         parameters = {
             **node.task_data.collection_parameters.model_dump(),
             **node.task_data.user_collection_parameters.model_dump(),
@@ -428,7 +427,6 @@ class QueueSerializer:
             **node.task_data.common_parameters.model_dump(),
             **node.task_data.legacy_parameters.model_dump(),
         }
-        parameters["osc_range"]=0
         pt = node.acquisitions[0].path_template
         parameters["path"] = pt.directory
         # As collected (the prefix may come from a template)
