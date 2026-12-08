@@ -76,13 +76,21 @@ class MultiCollectMockup(AbstractMultiCollect, HardwareObject):
                 ),
             )
 
-            for image in range(
-                data_collect_parameters["oscillation_sequence"][0]["number_of_images"]
-            ):
-                time.sleep(
-                    data_collect_parameters["oscillation_sequence"][0]["exposure_time"]
-                )
-                self.emit("collectImageTaken", image)
+            num_images = data_collect_parameters["oscillation_sequence"][0][
+                "number_of_images"
+            ]
+            # as AbstractMultiCollect.do_collect: appendix before arming, cleared after
+            self.set_stream_appendix(data_collect_parameters, num_images=num_images)
+            try:
+                for image in range(num_images):
+                    time.sleep(
+                        data_collect_parameters["oscillation_sequence"][0][
+                            "exposure_time"
+                        ]
+                    )
+                    self.emit("collectImageTaken", image)
+            finally:
+                self.clear_stream_appendix()
 
             data_collect_parameters["status"] = "Running"
             data_collect_parameters["status"] = "Data collection successful"

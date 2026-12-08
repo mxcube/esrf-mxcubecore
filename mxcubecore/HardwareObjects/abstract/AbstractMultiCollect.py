@@ -12,6 +12,7 @@ import gevent
 
 from mxcubecore import HardwareRepository as HWR
 from mxcubecore.BaseHardwareObjects import ConfiguredObject
+from mxcubecore.model.data_publisher import StreamAppendix, collection_key
 from mxcubecore.TaskUtils import cleanup, error_cleanup, task
 
 BeamlineControl = collections.namedtuple(
@@ -430,6 +431,84 @@ class AbstractMultiCollect(object):
                 (None, False, "Collection failed", 0, 0),
             )
 
+    def get_stream_appendix(
+        self, data_collect_parameters, first_image=0, stop=True, num_images=None
+    ):
+        """Get the detector stream header appendix for the next series.
+        Args:
+            data_collect_parameters (dict): Data collection parameters.
+            first_image (int): Image number of the first image of the series.
+            stop (bool): Stop the source after the series.
+            num_images (int): Number of images, if not a mesh scan.
+        Returns:
+            (StreamAppendix): The appendix, None if disabled or no file info.
+        """
+        if not self.get_property("stream_appendix", True):
+            return None
+        info = data_collect_parameters.get("fileinfo", {})
+        try:
+            key = collection_key(
+                info["directory"], info["prefix"], int(info["run_number"])
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+
+        kind, columns, rows = "line", 0, 0
+        if self.mesh and self.mesh_num_lines:
+            # Scan lines are grid rows (SampleView grids count cells "zig-zag")
+            rows = int(self.mesh_num_lines)
+            total = int(self.mesh_total_nb_frames or num_images or 0)
+            columns = total // rows if rows else 0
+            if columns > 0:
+                kind = "mesh"
+            else:
+                rows = 0
+        prefix = self.get_property("stream_appendix_source", "online")
+        return StreamAppendix(
+            dp_source=f"{prefix}:{key}",
+            collection=key,
+            kind=kind,
+            columns=columns,
+            rows=rows,
+            zig_zag=bool(self.get_property("mesh_zig_zag", True)),
+            first_image=first_image,
+            stop=stop,
+        )
+
+    def set_stream_appendix(
+        self, data_collect_parameters, first_image=0, stop=True, num_images=None
+    ):
+        """Set the detector stream header appendix
+        Args:
+            data_collect_parameters (dict): Data collection parameters.
+            first_image (int): Image number of the first image of the series.
+            stop (bool): Stop the source after the series.
+            num_images (int): Number of images, if not a mesh scan.
+        """
+        detector = HWR.beamline.detector
+        if detector is None or not hasattr(detector, "set_stream_appendix"):
+            return
+        try:
+            appendix = self.get_stream_appendix(
+                data_collect_parameters, first_image, stop, num_images
+            )
+            if appendix is not None:
+                detector.set_stream_appendix(appendix)
+        except Exception:
+            logging.getLogger("HWR").exception("Could not set stream header appendix")
+
+    def clear_stream_appendix(self):
+        """Clear the detector stream header appendix, after a collection."""
+        detector = HWR.beamline.detector
+        if detector is None or not hasattr(detector, "clear_stream_appendix"):
+            return
+        if not self.get_property("stream_appendix", True):
+            return
+        try:
+            detector.clear_stream_appendix()
+        except Exception:
+            logging.getLogger("HWR").exception("Could not clear stream header appendix")
+
     def do_collect(self, owner, data_collect_parameters):
         if self.__safety_shutter_close_task is not None:
             self.__safety_shutter_close_task.kill()
@@ -799,7 +878,7 @@ class AbstractMultiCollect(object):
                 )
                 raise
 
-        with cleanup(self.data_collection_cleanup):
+        with cleanup(self.data_collection_cleanup, self.clear_stream_appendix):
             # if not self.safety_shutter_opened():
             self.open_safety_shutter()
 
@@ -895,14 +974,25 @@ class AbstractMultiCollect(object):
                     data_collect_parameters.get("sample_reference", {}).get("cell", ""),
                 )
             if self.run_without_loop:
+                self.set_stream_appendix(data_collect_parameters, num_images=nframes)
                 self.execute_collect_without_loop(data_collect_parameters)
             else:
-                for start, wedge_size in wedges_to_collect:
+                images_before = 0
+                for wedge_index, (start, wedge_size) in enumerate(wedges_to_collect):
                     logging.getLogger("user_level_log").info(
                         "Preparing acquisition, start=%f, wedge size=%d",
                         start,
                         wedge_size,
                     )
+
+                    # one detector series per wedge: continue the same plot
+                    self.set_stream_appendix(
+                        data_collect_parameters,
+                        first_image=images_before,
+                        stop=wedge_index == len(wedges_to_collect) - 1,
+                        num_images=nframes,
+                    )
+                    images_before += wedge_size
 
                     self.prepare_acquisition(
                         1 if data_collect_parameters.get("dark", 0) else 0,
