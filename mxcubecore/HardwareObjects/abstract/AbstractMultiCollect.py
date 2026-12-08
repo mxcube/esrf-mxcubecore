@@ -430,6 +430,23 @@ class AbstractMultiCollect(object):
                 (None, False, "Collection failed", 0, 0),
             )
 
+    def set_stream_appendix(
+        self, data_collect_parameters, first_image=0, stop=True, num_images=None
+    ):
+        """Hook, before each detector series (wedge) of a collection: set the
+        detector stream header appendix for the online processing. Does
+        nothing here, see ESRFMultiCollect.
+        Args:
+            data_collect_parameters (dict): Data collection parameters.
+            first_image (int): Image number of the first image of the series.
+            stop (bool): Last series of the collection.
+            num_images (int): Number of images, if not a mesh scan.
+        """
+
+    def clear_stream_appendix(self):
+        """Hook, after a collection: clear the detector stream header
+        appendix. Does nothing here, see ESRFMultiCollect."""
+
     def do_collect(self, owner, data_collect_parameters):
         if self.__safety_shutter_close_task is not None:
             self.__safety_shutter_close_task.kill()
@@ -799,7 +816,7 @@ class AbstractMultiCollect(object):
                 )
                 raise
 
-        with cleanup(self.data_collection_cleanup):
+        with cleanup(self.data_collection_cleanup, self.clear_stream_appendix):
             # if not self.safety_shutter_opened():
             self.open_safety_shutter()
 
@@ -895,14 +912,25 @@ class AbstractMultiCollect(object):
                     data_collect_parameters.get("sample_reference", {}).get("cell", ""),
                 )
             if self.run_without_loop:
+                self.set_stream_appendix(data_collect_parameters, num_images=nframes)
                 self.execute_collect_without_loop(data_collect_parameters)
             else:
-                for start, wedge_size in wedges_to_collect:
+                images_before = 0
+                for wedge_index, (start, wedge_size) in enumerate(wedges_to_collect):
                     logging.getLogger("user_level_log").info(
                         "Preparing acquisition, start=%f, wedge size=%d",
                         start,
                         wedge_size,
                     )
+
+                    # one detector series per wedge: continue the same plot
+                    self.set_stream_appendix(
+                        data_collect_parameters,
+                        first_image=images_before,
+                        stop=wedge_index == len(wedges_to_collect) - 1,
+                        num_images=nframes,
+                    )
+                    images_before += wedge_size
 
                     self.prepare_acquisition(
                         1 if data_collect_parameters.get("dark", 0) else 0,

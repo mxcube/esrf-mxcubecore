@@ -11,6 +11,7 @@ from mxcubecore.model.data_publisher import (
     CHANNEL_PREFIX,
     DataPoints,
     SourceDescription,
+    StreamAppendix,
     collection_key,
     description_key,
     mesh_position,
@@ -187,3 +188,17 @@ def test_mesh_position():
     positions = [mesh_position(i, 3) for i in range(6)]
     assert positions == [(0, 0), (1, 0), (2, 0), (2, 1), (1, 1), (0, 1)]
     assert mesh_position(4, 3, zig_zag=False) == (1, 1)
+
+
+def test_stream_appendix():
+    key = collection_key("/data/x/", "mesh", 2)
+    app = StreamAppendix(
+        dp_source=f"dozor:{key}", collection=key, kind="mesh", columns=4, rows=3
+    )
+    data = json.loads(app.to_header())
+    assert data["dp_source"] == "dozor:/data/x/mesh_2"
+    assert data["kind"] == "mesh" and data["columns"] == 4 and data["zig_zag"] is True
+    assert "axis_labels" not in data
+    assert StreamAppendix.model_validate_json(app.to_header()) == app
+    with pytest.raises(ValueError):
+        StreamAppendix(dp_source="a", kind="spiral")

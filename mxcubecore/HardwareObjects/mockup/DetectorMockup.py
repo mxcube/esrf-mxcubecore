@@ -2,6 +2,7 @@ import time
 
 from mxcubecore.BaseHardwareObjects import HardwareObjectState
 from mxcubecore.HardwareObjects.abstract.AbstractDetector import AbstractDetector
+from mxcubecore.model.data_publisher import StreamAppendix, stream_appendix_text
 
 
 class DetectorMockup(AbstractDetector):
@@ -27,6 +28,7 @@ class DetectorMockup(AbstractDetector):
 
         # 'slot' for child object
         self.detector_distance = None
+        self._stream_appendix = ""
 
     def init(self):
         """
@@ -67,6 +69,28 @@ class DetectorMockup(AbstractDetector):
         Starts acquisition
         """
         return
+
+    def set_stream_appendix(self, appendix: StreamAppendix | dict | str | None) -> bool:
+        """Set the stream header appendix, emits streamAppendixChanged.
+        Args:
+            appendix (StreamAppendix, dict, str): The appendix, None clears it.
+        Returns:
+            (bool): Always True.
+        """
+        self._stream_appendix = stream_appendix_text(appendix)
+        self.emit("streamAppendixChanged", self._stream_appendix)
+        return True
+
+    def get_stream_appendix(self) -> str | None:
+        """Get the stream header appendix.
+        Returns:
+            (str): The appendix.
+        """
+        return self._stream_appendix
+
+    def clear_stream_appendix(self) -> bool:
+        """Clear the stream header appendix."""
+        return self.set_stream_appendix(None)
 
     def restart(self) -> None:
         self.update_state(HardwareObjectState.BUSY)
