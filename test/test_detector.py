@@ -86,3 +86,31 @@ class TestDetector(TestHardwareObjectBase.TestHardwareObjectBase):
             )
 
             assert outer_radius == val, "Outer radius incorrect"
+
+
+def test_stream_appendix(test_object):
+    """The mockup keeps the stream header appendix like the Eiger sets it on the DCU"""
+    from mxcubecore.model.data_publisher import StreamAppendix
+
+    received = []
+
+    def on_change(value):
+        received.append(value)
+
+    test_object.connect("streamAppendixChanged", on_change)
+    appendix = StreamAppendix(
+        dp_source="dozor:/data/x/mesh_1", kind="mesh", columns=4, rows=3
+    )
+    assert test_object.set_stream_appendix(appendix)
+    assert test_object.get_stream_appendix() == appendix.to_header()
+    assert received == [appendix.to_header()]
+
+    test_object.set_stream_appendix({"dp_source": "a"})
+    assert StreamAppendix.model_validate_json(test_object.get_stream_appendix()) == (
+        StreamAppendix(dp_source="a")
+    )
+    with pytest.raises(ValueError):
+        test_object.set_stream_appendix({"kind": "mesh"})  # dp_source missing
+
+    assert test_object.clear_stream_appendix()
+    assert test_object.get_stream_appendix() == ""
