@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 from mxcubecore import HardwareRepository as HWR
 from mxcubecore.BaseHardwareObjects import HardwareObject
 from mxcubecore.HardwareObjects.abstract.AbstractMultiCollect import *
+from mxcubecore.model.data_publisher import StreamAppendix, collection_key
 from mxcubecore.model.queue_model_objects import PathTemplate
 from mxcubecore.utils.conversion import string_types
 
@@ -27,6 +28,12 @@ class ESRFMultiCollect(AbstractMultiCollect, HardwareObject):
         minimum_phi_oscillation: float | None = None
         # {'type': .., 'device_uri': ..}, or a list of them
         undulator: dict | list | None = None
+        # detector stream header appendix, for the online processing
+        # (mxstreamwatch): off with stream_appendix false; the data publisher
+        # source is <stream_appendix_source>:<collection key>
+        stream_appendix: bool = True
+        stream_appendix_source: str = "online"
+        mesh_zig_zag: bool = True
 
     def __init__(self, name):
         AbstractMultiCollect.__init__(self)
@@ -216,6 +223,85 @@ class ESRFMultiCollect(AbstractMultiCollect, HardwareObject):
             return HWR.beamline.energy.set_value(energy)
         else:
             return
+
+    def get_stream_appendix(
+        self, data_collect_parameters, first_image=0, stop=True, num_images=None
+    ):
+        """Get the detector stream header appendix for the next series.
+        Args:
+            data_collect_parameters (dict): Data collection parameters.
+            first_image (int): Image number of the first image of the series.
+            stop (bool): Stop the source after the series.
+            num_images (int): Number of images, if not a mesh scan.
+        Returns:
+            (StreamAppendix): The appendix, None if disabled or no file info.
+        """
+        if not self.get_property("stream_appendix", True):
+            return None
+        info = data_collect_parameters.get("fileinfo", {})
+        try:
+            key = collection_key(
+                info["directory"], info["prefix"], int(info["run_number"])
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+
+        kind, columns, rows = "line", 0, 0
+        if self.mesh and self.mesh_num_lines:
+            # Scan lines are grid rows (SampleView grids count cells "zig-zag")
+            rows = int(self.mesh_num_lines)
+            total = int(self.mesh_total_nb_frames or num_images or 0)
+            columns = total // rows if rows else 0
+            if columns > 0:
+                kind = "mesh"
+            else:
+                rows = 0
+        prefix = self.get_property("stream_appendix_source", "online")
+        return StreamAppendix(
+            dp_source=f"{prefix}:{key}",
+            collection=key,
+            kind=kind,
+            columns=columns,
+            rows=rows,
+            zig_zag=bool(self.get_property("mesh_zig_zag", True)),
+            first_image=first_image,
+            stop=stop,
+        )
+
+    def set_stream_appendix(
+        self, data_collect_parameters, first_image=0, stop=True, num_images=None
+    ):
+        """Set the detector stream header appendix, before each detector
+        series (wedge) of a collection.
+        Args:
+            data_collect_parameters (dict): Data collection parameters.
+            first_image (int): Image number of the first image of the series.
+            stop (bool): Stop the source after the series.
+            num_images (int): Number of images, if not a mesh scan.
+        """
+        detector = HWR.beamline.detector
+        if detector is None or not hasattr(detector, "set_stream_appendix"):
+            return
+        try:
+            appendix = self.get_stream_appendix(
+                data_collect_parameters, first_image, stop, num_images
+            )
+            if appendix is not None:
+                detector.set_stream_appendix(appendix)
+        except Exception:
+            logging.getLogger("HWR").exception("Could not set stream header appendix")
+
+    def clear_stream_appendix(self):
+        """Clear the detector stream header appendix, after a collection."""
+        detector = HWR.beamline.detector
+        if detector is None or not hasattr(detector, "clear_stream_appendix"):
+            return
+        if not self.get_property("stream_appendix", True):
+            return
+        try:
+            detector.clear_stream_appendix()
+        except Exception:
+            logging.getLogger("HWR").exception("Could not clear stream header appendix")
 
     def data_collection_cleanup(self):
         try:

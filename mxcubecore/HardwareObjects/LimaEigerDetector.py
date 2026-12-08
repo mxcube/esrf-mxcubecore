@@ -9,9 +9,11 @@ import time
 from pathlib import Path
 
 import gevent
+import requests
 
 from mxcubecore import HardwareRepository as HWR
 from mxcubecore.HardwareObjects.abstract.AbstractDetector import AbstractDetector
+from mxcubecore.model.data_publisher import StreamAppendix, stream_appendix_text
 from mxcubecore.model.queue_model_objects import PathTemplate
 from mxcubecore.TaskUtils import task
 
@@ -219,6 +221,78 @@ class LimaEigerDetector(AbstractDetector):
         self.get_channel_object("saving_overwrite_policy").set_value("OVERWRITE")
         # 'SOFTWARE', 'HARDWARE'
         self.get_channel_object("saving_managed_mode").set_value("HARDWARE")
+
+    def _simplon_url(self, subsystem: str, section: str, key: str) -> str | None:
+        """SIMPLON REST URL, None if simplon_host is not configured."""
+        host = self.get_property("simplon_host")
+
+        if not host:
+            return None
+
+        host = str(host).rstrip("/")
+
+        if "://" not in host:
+            host = f"http://{host}"
+
+        api = self.get_property("simplon_api", "1.8.0")
+
+        return f"{host}/{subsystem}/api/{api}/{section}/{key}"
+
+    def set_stream_appendix(self, appendix: StreamAppendix | dict | str | None) -> bool:
+        """Set the SIMPLON stream header appendix.
+        Args:
+            appendix (StreamAppendix, dict, str): The appendix, None clears it.
+        Returns:
+            (bool): True if the DCU accepted it, False otherwise.
+        """
+        url = self._simplon_url("stream", "config", "header_appendix")
+
+        if url is None:
+            self.log.debug("No simplon_host configured, stream appendix not set")
+            return False
+
+        text = stream_appendix_text(appendix)
+
+        try:
+            response = requests.put(
+                url,
+                json={"value": text},
+                timeout=float(self.get_property("simplon_timeout", 2.0)),
+            )
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            self.log.warning("Could not set the stream header appendix: %s", exc)
+            return False
+
+        self.log.debug("Stream header appendix set to %r", text)
+
+        return True
+
+    def get_stream_appendix(self) -> str | None:
+        """Get the SIMPLON stream header appendix.
+        Returns:
+            (str): The appendix, None if not available.
+        """
+        url = self._simplon_url("stream", "config", "header_appendix")
+
+        if url is None:
+            return None
+        try:
+            response = requests.get(
+                url, timeout=float(self.get_property("simplon_timeout", 2.0))
+            )
+            response.raise_for_status()
+        except (requests.RequestException, ValueError) as exc:
+            self.log.warning("Could not read the stream header appendix: %s", exc)
+            return None
+        return response.json().get("value")
+
+    def clear_stream_appendix(self) -> bool:
+        """Clear the stream header appendix.
+        Returns:
+            (bool): True if the DCU accepted it, False otherwise.
+        """
+        return self.set_stream_appendix(None)
 
     def set_energy_threshold(self, energy):
         minE = self.get_property("minE")

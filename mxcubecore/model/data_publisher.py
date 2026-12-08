@@ -125,3 +125,41 @@ class Frame(BaseModel):
 
     def log(self) -> LogMessage:
         return LogMessage(**self.data)
+
+
+class StreamAppendix(BaseModel):
+    """Detector stream header appendix, linking a series to source dp_source.
+
+    kind "line": x is the image number. "mesh": x, y are column, row from 1,
+    see mesh_position. first_image offsets the image numbers of a scan split
+    over several series; stop=False keeps the source running after the series.
+    """
+
+    dp_source: str
+    collection: str = ""
+    kind: str = Field("line", pattern="^(line|mesh)$")
+    columns: int = 0
+    rows: int = 0
+    zig_zag: bool = True
+    first_image: int = 0
+    stop: bool = True
+    name: str = ""
+    receiver: str = ""
+    axis_labels: list[str] | None = None
+
+    model_config = ConfigDict(extra="ignore")
+
+    def to_header(self) -> str:
+        """Appendix as a JSON string."""
+        return self.model_dump_json(exclude_none=True)
+
+
+def stream_appendix_text(appendix: "StreamAppendix | dict | str | None") -> str:
+    """Appendix as a string, a dict is validated, None gives "" (cleared)."""
+    if appendix is None:
+        return ""
+    if isinstance(appendix, dict):
+        appendix = StreamAppendix(**appendix)
+    if isinstance(appendix, StreamAppendix):
+        return appendix.to_header()
+    return str(appendix)
