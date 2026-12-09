@@ -13,7 +13,12 @@ from mxcubecore.model.common import (
     PathParameters,
     StandardCollectionParameters,
 )
-from mxcubecore.model.data_publisher import PlotDim, collection_key, mesh_position
+from mxcubecore.model.data_publisher import (
+    PlotDim,
+    collection_key,
+    mesh_lines,
+    mesh_position,
+)
 from mxcubecore.model.queue_model_objects import DataCollection
 from mxcubecore.queue_entry.base_queue_entry import (
     BaseQueueEntry,
@@ -81,6 +86,7 @@ class TestMeshCollectionQueueEntry(BaseQueueEntry):
         params = model.task_data.user_collection_parameters
 
         cols, rows = grid.num_cols, grid.num_rows
+        lines = mesh_lines(HWR.beamline.diffractometer.head_orientation)
         publish(
             "register",
             source_id,
@@ -94,7 +100,7 @@ class TestMeshCollectionQueueEntry(BaseQueueEntry):
         try:
             for image in range(cols * rows):
                 gevent.sleep(params.exp_time)
-                col, row = mesh_position(image, cols)
+                col, row = mesh_position(image, cols, rows=rows, lines=lines)
                 hits = _fake_hits(col / max(cols - 1, 1), row / max(rows - 1, 1))
                 publish("pub", source_id, {"x": col + 1, "y": row + 1, "z": hits})
         finally:
