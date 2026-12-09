@@ -26,6 +26,7 @@ from ast import literal_eval
 from functools import reduce
 from io import BytesIO
 
+import gevent
 import numpy as np
 from gevent import GreenletExit
 from PIL import Image
@@ -40,6 +41,9 @@ from mxcubecore.model import queue_model_objects as qmo
 
 __copyright__ = """by the MXCuBE collaboration """
 __license__ = "LGPLv3+"
+
+# Shape positions are updated at most every SHAPE_UPDATE_INTERVAL s while motors move
+SHAPE_UPDATE_INTERVAL = 0.1
 
 
 def combine_images(img1, img2):
@@ -92,6 +96,7 @@ class SampleView(AbstractSampleView):
         self.hide_grid_threshold = None
         self._last_oav_image = None
         self._camera = None
+        self._shape_update_task = None
 
     def init(self):
         super().init()
@@ -130,6 +135,9 @@ class SampleView(AbstractSampleView):
                 self.centring_motors[role].motor.connect(
                     "stateChanged", self._update_shape_positions
                 )
+                self.centring_motors[role].motor.connect(
+                    "valueChanged", self._motor_moved
+                )
 
         diffr.zoom.connect("valueChanged", self._update_shape_positions)
 
@@ -148,13 +156,37 @@ class SampleView(AbstractSampleView):
             self.harvester_reference = literal_eval(harvester_reference)
 
     def _update_shape_positions(self, *args, **kwargs):
-        _shapes = self._shapes.copy()
+        """Update the shape positions, emits shapesChanged."""
+        if self._compute_shape_positions():
+            self.emit("shapesChanged")
 
-        for _key, shape in _shapes.items():
-            shape.update_position(self.motor_positions_to_screen)
+    def _motor_moved(self, *args, **kwargs):
+        if self._shape_update_task is None:
+            self._shape_update_task = gevent.spawn_later(
+                SHAPE_UPDATE_INTERVAL, self._update_moving_shape_positions
+            )
 
-        self._shapes = _shapes
-        self.emit("shapesChanged")
+    def _update_moving_shape_positions(self):
+        """Update the shape positions while motors move, emits shapePositionsChanged."""
+        self._shape_update_task = None
+        if self._compute_shape_positions():
+            self.emit("shapePositionsChanged")
+
+    def _compute_shape_positions(self) -> bool:
+        """Screen positions of all shapes, without waiting for the diffractometer.
+
+        Motor positions are read once. Returns False if it failed.
+        """
+        try:
+            current = self.get_positions()
+            for shape in list(self._shapes.values()):
+                shape.update_position(
+                    lambda pos: self._positions_to_screen(pos, current)
+                )
+        except Exception:
+            self.log.debug("Could not update shape positions", exc_info=True)
+            return False
+        return True
 
     def get_positions(self) -> dict[str, float]:
         """Get motor positions for the centring motors.
@@ -234,14 +266,22 @@ class SampleView(AbstractSampleView):
         """
         if not positions_dict:
             raise RuntimeError("Unknown position")
-        diffr = HWR.beamline.diffractometer
-        pixels_per_mm_x, pixels_per_mm_y = diffr.get_pixels_per_mm()
+        HWR.beamline.diffractometer.wait_status_ready(50)
+        return self._positions_to_screen(positions_dict, self.get_positions())
+
+    def _positions_to_screen(
+        self, positions_dict: dict[str, float], motors_dict: dict[str, float]
+    ) -> tuple[int, int]:
+        """Get the x,y pixel value of positions_dict, motors at motors_dict."""
+        if not positions_dict:
+            raise RuntimeError("Unknown position")
+        pixels_per_mm_x, pixels_per_mm_y = (
+            HWR.beamline.diffractometer.get_pixels_per_mm()
+        )
         if not all([pixels_per_mm_x, pixels_per_mm_y]):
             return 0, 0
 
         new_pos_dict = {}
-        diffr.wait_status_ready(50)
-        motors_dict = self.get_positions()
         for key, val in positions_dict.items():
             if val is None:
                 continue
@@ -1159,22 +1199,23 @@ class Grid(Shape):
         self.beam_width = 0
         self.beam_height = 0
         self.hide_threshold = 5
+        # cos of the omega rotation since the grid was drawn: vertical scale on screen
+        self.projection = 1.0
 
         self.set_id(Grid.SHAPE_COUNT)
 
     def update_position(self, transform):
-        omega_pos = HWR.beamline.diffractometer.omega.get_value() % 360
-        _d = abs((self.get_centred_position().omega % 360) - omega_pos)
-
+        """Follow the motors, the grid spins with omega."""
         if self.user_state == "HIDDEN":
             self.state = "HIDDEN"
             return
 
-        if min(_d, 360 - _d) > self.shapes_hw_object.hide_grid_threshold:
-            self.state = "HIDDEN"
-        else:
-            super().update_position(transform)
-            self.state = "SAVED"
+        omega = HWR.beamline.diffractometer.omega.get_value()
+        self.projection = math.cos(
+            math.radians(omega - self.get_centred_position().omega)
+        )
+        super().update_position(transform)
+        self.state = "SAVED"
 
     def get_centred_position(self):
         return self.cp_list[0]
