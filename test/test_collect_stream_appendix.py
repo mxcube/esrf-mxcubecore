@@ -38,7 +38,17 @@ def test_mesh_appendix(collect):
     collect.set_mesh_scan_parameters(3, 12, None, None)
     app = collect.get_stream_appendix(_params(), first_image=4, stop=False)
     assert (app.kind, app.columns, app.rows, app.zig_zag) == ("mesh", 4, 3, True)
+    assert app.lines == "rows"
     assert (app.first_image, app.stop) == (4, False)
+
+
+def test_mesh_appendix_vertical_head(collect, beamline, monkeypatch):
+    """On a vertical goniometer head the scan lines are the grid columns"""
+    monkeypatch.setattr(beamline.diffractometer, "head_orientation", "vertical")
+    collect.set_mesh(True)
+    collect.set_mesh_scan_parameters(3, 12, None, None)
+    app = collect.get_stream_appendix(_params())
+    assert (app.kind, app.columns, app.rows, app.lines) == ("mesh", 3, 4, "columns")
 
 
 def test_no_appendix_without_fileinfo_or_when_disabled(collect, monkeypatch):

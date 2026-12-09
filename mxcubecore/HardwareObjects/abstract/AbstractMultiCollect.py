@@ -12,7 +12,11 @@ import gevent
 
 from mxcubecore import HardwareRepository as HWR
 from mxcubecore.BaseHardwareObjects import ConfiguredObject
-from mxcubecore.model.data_publisher import StreamAppendix, collection_key
+from mxcubecore.model.data_publisher import (
+    StreamAppendix,
+    collection_key,
+    mesh_lines,
+)
 from mxcubecore.TaskUtils import cleanup, error_cleanup, task
 
 BeamlineControl = collections.namedtuple(
@@ -454,15 +458,19 @@ class AbstractMultiCollect(object):
             return None
 
         kind, columns, rows = "line", 0, 0
+        diffractometer = HWR.beamline.diffractometer
+        lines = mesh_lines(getattr(diffractometer, "head_orientation", None))
         if self.mesh and self.mesh_num_lines:
-            # Scan lines are grid rows (SampleView grids count cells "zig-zag")
-            rows = int(self.mesh_num_lines)
+            # The scan lines are the grid rows, or columns on a vertical head
+            num_lines = int(self.mesh_num_lines)
             total = int(self.mesh_total_nb_frames or num_images or 0)
-            columns = total // rows if rows else 0
-            if columns > 0:
+            per_line = total // num_lines
+            if per_line > 0:
                 kind = "mesh"
-            else:
-                rows = 0
+                if lines == "columns":
+                    columns, rows = num_lines, per_line
+                else:
+                    columns, rows = per_line, num_lines
         prefix = self.get_property("stream_appendix_source", "online")
         return StreamAppendix(
             dp_source=f"{prefix}:{key}",
@@ -471,6 +479,7 @@ class AbstractMultiCollect(object):
             columns=columns,
             rows=rows,
             zig_zag=bool(self.get_property("mesh_zig_zag", True)),
+            lines=lines,
             first_image=first_image,
             stop=stop,
         )

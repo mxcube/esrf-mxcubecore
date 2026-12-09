@@ -191,3 +191,16 @@ def test_grid_spins_with_omega(beamline):
         sample_view._update_shape_positions()
         assert grid.state == "SAVED"
         assert grid.projection == pytest.approx(math.cos(math.radians(angle)))
+        assert grid.projection_axis == "y"
+
+
+def test_grid_projection_axis_vertical_head(beamline, monkeypatch):
+    """With chi_angle 90 the omega axis is vertical: grids squash horizontally"""
+    sample_view = beamline.sample_view
+    for centring_motor in sample_view.centring_motors.values():
+        centring_motor.motor.wait_ready(timeout=10)
+    mpos = sample_view.get_positions()
+    grid = sample_view.add_shape_from_mpos([mpos, mpos], (0, 0), "G")
+    monkeypatch.setattr(sample_view, "chi_angle", 90)
+    sample_view._update_shape_positions()
+    assert grid.projection_axis == "x"

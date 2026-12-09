@@ -14,6 +14,7 @@ from mxcubecore.model.data_publisher import (
     StreamAppendix,
     collection_key,
     description_key,
+    mesh_lines,
     mesh_position,
 )
 from mxcubecore.utils.data_publisher_client import DataPublisherClient
@@ -188,6 +189,19 @@ def test_mesh_position():
     positions = [mesh_position(i, 3) for i in range(6)]
     assert positions == [(0, 0), (1, 0), (2, 0), (2, 1), (1, 1), (0, 1)]
     assert mesh_position(4, 3, zig_zag=False) == (1, 1)
+
+
+def test_mesh_position_along_columns():
+    """Vertical head: images run down the columns, every other column upwards."""
+    positions = [mesh_position(i, 2, rows=3, lines="columns") for i in range(6)]
+    assert positions == [(0, 0), (0, 1), (0, 2), (1, 2), (1, 1), (1, 0)]
+    assert mesh_position(4, 2, zig_zag=False, rows=3, lines="columns") == (1, 1)
+
+
+def test_mesh_lines():
+    assert mesh_lines("vertical") == "columns"
+    assert mesh_lines("horizontal") == "rows"
+    assert mesh_lines(None) == "rows"
 
 
 def test_stream_appendix():

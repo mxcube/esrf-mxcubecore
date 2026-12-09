@@ -14,6 +14,7 @@ Description and data keys expire some time after the last update, see
 """
 
 from enum import Enum
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -27,8 +28,34 @@ def collection_key(directory: str, prefix: str, run_number: int) -> str:
     return f"{directory.rstrip('/')}/{prefix}_{run_number}"
 
 
-def mesh_position(index: int, columns: int, zig_zag: bool = True) -> tuple[int, int]:
-    """(column, row), from 0, of the index-th image of a mesh scan along rows."""
+MeshLines = Literal["rows", "columns"]
+
+
+def mesh_lines(head_orientation: str | None) -> MeshLines:
+    """Scan lines of a mesh: rows for a horizontal goniometer head, columns
+    (top to bottom) for a vertical one.
+    """
+    return "columns" if head_orientation == "vertical" else "rows"
+
+
+def mesh_position(
+    index: int,
+    columns: int,
+    zig_zag: bool = True,
+    rows: int = 0,
+    lines: MeshLines = "rows",
+) -> tuple[int, int]:
+    """(column, row), from 0, of the index-th image of a mesh scan.
+
+    The scan starts in the top left cell. lines "rows": left to right along
+    the rows; "columns": top to bottom along the columns, which needs rows.
+    With zig_zag every other line is scanned backwards.
+    """
+    if lines == "columns":
+        column, row = divmod(index, rows)
+        if zig_zag and column % 2:
+            row = rows - 1 - row
+        return column, row
     row, column = divmod(index, columns)
     if zig_zag and row % 2:
         column = columns - 1 - column
@@ -131,8 +158,9 @@ class StreamAppendix(BaseModel):
     """Detector stream header appendix, linking a series to source dp_source.
 
     kind "line": x is the image number. "mesh": x, y are column, row from 1,
-    see mesh_position. first_image offsets the image numbers of a scan split
-    over several series; stop=False keeps the source running after the series.
+    see mesh_position; lines tells if the scan lines are rows or columns.
+    first_image offsets the image numbers of a scan split over several
+    series; stop=False keeps the source running after the series.
     """
 
     dp_source: str
@@ -141,6 +169,7 @@ class StreamAppendix(BaseModel):
     columns: int = 0
     rows: int = 0
     zig_zag: bool = True
+    lines: MeshLines = "rows"
     first_image: int = 0
     stop: bool = True
     name: str = ""

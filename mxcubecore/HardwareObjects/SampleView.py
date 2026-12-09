@@ -1199,8 +1199,10 @@ class Grid(Shape):
         self.beam_width = 0
         self.beam_height = 0
         self.hide_threshold = 5
-        # cos of the omega rotation since the grid was drawn: vertical scale on screen
+        # cos of the omega rotation since the grid was drawn: scale on screen
+        # along projection_axis, "y" (horizontal omega axis) or "x" (vertical)
         self.projection = 1.0
+        self.projection_axis = "y"
 
         self.set_id(Grid.SHAPE_COUNT)
 
@@ -1213,6 +1215,11 @@ class Grid(Shape):
         omega = HWR.beamline.diffractometer.omega.get_value()
         self.projection = math.cos(
             math.radians(omega - self.get_centred_position().omega)
+        )
+        # chi_angle 90: the omega axis is vertical on screen
+        chi_angle = getattr(self.shapes_hw_object, "chi_angle", 0) or 0
+        self.projection_axis = (
+            "x" if abs(math.sin(math.radians(chi_angle))) > 0.5 else "y"
         )
         super().update_position(transform)
         self.state = "SAVED"
