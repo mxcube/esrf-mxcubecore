@@ -8,9 +8,11 @@ from mxcubecore.queue_entry.test_center_and_collect import (
     _current,
     best_mesh_cell,
     cell_offset_mm,
+    cells_to_cover,
     mesh_range_mm,
     reached,
     rotated_omega,
+    tip_mesh_rect,
 )
 
 
@@ -214,3 +216,34 @@ def test_reached():
     assert not reached("omega", 89.991, 359.991)
     assert reached("phiy", -0.7046, -0.7048)
     assert not reached("phiy", 0.5, 360.5)
+
+
+def test_tip_mesh_rect():
+    """The mesh starts at the tip and runs along the sample, centred across."""
+    # vertical goniometer, sample above the tip: 0.2 up, 0.1 wide
+    assert tip_mesh_rect(0.2, 0.1, "up") == pytest.approx((-0.05, -0.2, 0.1, 0.2))
+    assert tip_mesh_rect(0.2, 0.1, "down") == pytest.approx((-0.05, 0.0, 0.1, 0.2))
+    # horizontal goniometer, sample right of the tip
+    assert tip_mesh_rect(0.2, 0.1, "right") == pytest.approx((0.0, -0.05, 0.2, 0.1))
+    assert tip_mesh_rect(0.2, 0.1, "left") == pytest.approx((-0.2, -0.05, 0.2, 0.1))
+    with pytest.raises(ValueError, match="Unknown direction"):
+        tip_mesh_rect(0.2, 0.1, "sideways")
+    # with a margin beyond the tip: 0.05 above it, 0.2 below
+    assert tip_mesh_rect(0.2, 0.1, "down", 0.05) == pytest.approx(
+        (-0.05, -0.05, 0.1, 0.25)
+    )
+    assert tip_mesh_rect(0.2, 0.1, "up", 0.05) == pytest.approx(
+        (-0.05, -0.2, 0.1, 0.25)
+    )
+    assert tip_mesh_rect(0.2, 0.1, "right", 0.05) == pytest.approx(
+        (-0.05, -0.05, 0.25, 0.1)
+    )
+    assert tip_mesh_rect(0.2, 0.1, "left", 0.05) == pytest.approx(
+        (-0.2, -0.05, 0.25, 0.1)
+    )
+
+
+def test_cells_to_cover():
+    assert cells_to_cover(0.2, 0.01) == 20
+    assert cells_to_cover(0.1, 0.03) == 4
+    assert cells_to_cover(0.001, 0.05) == 1

@@ -1,7 +1,11 @@
 """TestCenterAndCollect: simple X-ray centring followed by a data collection.
 
 1. Mesh scan of the grid drawn in the sample view; the cell with the most
-   hits gives the crystal position seen from the front.
+   hits gives the crystal position seen from the front. Added from the
+   sample list, without a grid, the grid is made from the loop tip (the
+   point saved by the centring after the mount): TIP_MESH_LENGTH along the
+   sample from the tip, TIP_MESH_MARGIN beyond it and TIP_MESH_WIDTH across,
+   in beam sized cells.
 2. Rotate omega by 90 degrees, centred on that cell, and scan a finer mesh of
    beam sized cells, FINE_MESH_HALF_SIZE beam sizes in each direction from
    it; the cell with the most hits gives the crystal position seen from the
@@ -70,6 +74,15 @@ DETECTOR_TIMEOUT = 60.0
 # The fine mesh extends this many beam sizes in each direction from the best
 # cell of the first mesh: 2 * FINE_MESH_HALF_SIZE + 1 cells a side
 FINE_MESH_HALF_SIZE = 5
+# Grid made from the loop tip (task added from the sample list): mm along the
+# sample from the tip, beyond the tip (the other way), and across
+TIP_MESH_LENGTH = 0.2
+TIP_MESH_MARGIN = 0.05
+TIP_MESH_WIDTH = 0.1
+# Screen direction from the loop tip along the sample (towards the pin), by
+# goniometer head orientation: on a vertical goniometer the sample points
+# upwards, the tip on top, so the sample runs down from it
+TIP_MESH_TOWARDS = {"vertical": "down", "horizontal": "right"}
 
 
 class TestCenterAndCollectUserCollectionParameters(BaseModel):
@@ -133,15 +146,19 @@ class TestCenterAndCollectQueueEntry(BaseQueueEntry):
     QMO = TestCenterAndCollectQueueModel
     DATA_MODEL = TestCenterAndCollectTaskParameters
     NAME = "TestCenterAndCollect"
-    REQUIRES = [TaskPrerequisite.GRID]
+    REQUIRES = [TaskPrerequisite.GRID, TaskPrerequisite.SAMPLE_LIST]
 
     def execute(self):
         super().execute()
         model = self.get_data_model()
         params = model.task_data.user_collection_parameters
         grid = HWR.beamline.sample_view.get_shape(model.shape)
-        if grid is None or grid.num_cols < 1 or grid.num_rows < 1:
-            msg = f"TestCenterAndCollect: no grid {model.shape!r}"
+        if grid is None or getattr(grid, "t", "") != "G":
+            # added from the sample list: grid from the loop tip
+            grid = self._grid_from_tip()
+            model.shape = grid.id
+        if grid.num_cols < 1 or grid.num_rows < 1:
+            msg = f"TestCenterAndCollect: empty grid {grid.name}"
             raise QueueExecutionException(msg, self)
         mode = "simulated" if params.simulate else "real"
         log.info("X-ray centring (%s) on %s", mode, grid.name)
@@ -364,29 +381,75 @@ class TestCenterAndCollectQueueEntry(BaseQueueEntry):
 
     def _make_fine_grid(self, grid):
         """Grid of beam sized cells centred on the beam, FINE_MESH_HALF_SIZE
-        beam sizes in each direction, added to the sample view as if drawn
-        there (cell sizes in micrometre, screen sizes in pixels)."""
-        sample_view = HWR.beamline.sample_view
+        beam sizes in each direction."""
         beam_w, beam_h = HWR.beamline.beam.get_value()[:2]
         n_cells = 2 * FINE_MESH_HALF_SIZE + 1
-        half_w, half_h = n_cells * beam_w / 2, n_cells * beam_h / 2
-        top_left = self._screen_offset_position(-half_w, -half_h)
-        centre = self._screen_offset_position(0, 0)
-        fine = sample_view.add_shape_from_mpos(
-            [top_left, centre], _screen_offset(-half_w, -half_h), "G"
+        return self._make_grid(
+            -n_cells * beam_w / 2,
+            -n_cells * beam_h / 2,
+            n_cells,
+            n_cells,
+            grid.cell_count_fun,
+        )
+
+    def _grid_from_tip(self):
+        """Grid from the loop tip, TIP_MESH_LENGTH along the sample,
+        TIP_MESH_MARGIN beyond the tip and TIP_MESH_WIDTH across, in beam
+        sized cells: from the newest point of
+        the sample view (the centring after the mount saves one on the tip),
+        else from where the sample is."""
+        sample_view = HWR.beamline.sample_view
+        tip = _newest_point(sample_view)
+        if tip is None:
+            log.warning("No centred point on the loop tip, using the current position")
+        else:
+            log.info("Grid from the loop tip, %s", tip.name)
+            _move(tip.mpos())
+        head = getattr(HWR.beamline.diffractometer, "head_orientation", None)
+        towards = TIP_MESH_TOWARDS.get(head or "horizontal", "right")
+        left, top, width, height = tip_mesh_rect(
+            TIP_MESH_LENGTH, TIP_MESH_WIDTH, towards, TIP_MESH_MARGIN
+        )
+        beam_w, beam_h = HWR.beamline.beam.get_value()[:2]
+        cell_counting = getattr(
+            HWR.beamline.get_default_acquisition_parameters("mesh"),
+            "cell_counting",
+            "zig-zag",
+        )
+        return self._make_grid(
+            left,
+            top,
+            cells_to_cover(width, beam_w),
+            cells_to_cover(height, beam_h),
+            cell_counting,
+        )
+
+    def _make_grid(self, left_mm, top_mm, n_cols, n_rows, cell_count_fun):
+        """Grid of n_cols x n_rows beam sized cells, its top left corner
+        (left_mm, top_mm) from the beam on screen, added to the sample view as
+        if drawn there (cell sizes in micrometre, screen sizes in pixels)."""
+        sample_view = HWR.beamline.sample_view
+        beam_w, beam_h = HWR.beamline.beam.get_value()[:2]
+        width_mm, height_mm = n_cols * beam_w, n_rows * beam_h
+        top_left = self._screen_offset_position(left_mm, top_mm)
+        centre = self._screen_offset_position(
+            left_mm + width_mm / 2, top_mm + height_mm / 2
+        )
+        grid = sample_view.add_shape_from_mpos(
+            [top_left, centre], _screen_offset(left_mm, top_mm), "G"
         )
         ppm = HWR.beamline.diffractometer.get_pixels_per_mm()
-        fine.update_from_dict(
+        grid.update_from_dict(
             {
-                "num_cols": n_cells,
-                "num_rows": n_cells,
+                "num_cols": n_cols,
+                "num_rows": n_rows,
                 "cell_width": beam_w * 1000,
                 "cell_height": beam_h * 1000,
                 "cell_h_space": 0,
                 "cell_v_space": 0,
-                "width": n_cells * beam_w * ppm[0],
-                "height": n_cells * beam_h * ppm[1],
-                "cell_count_fun": grid.cell_count_fun,
+                "width": width_mm * ppm[0],
+                "height": height_mm * ppm[1],
+                "cell_count_fun": cell_count_fun,
                 "pixels_per_mm": ppm,
                 "beam_pos": HWR.beamline.beam.get_beam_position_on_screen(),
                 "beam_width": beam_w,
@@ -394,7 +457,7 @@ class TestCenterAndCollectQueueEntry(BaseQueueEntry):
             }
         )
         sample_view.emit("shapesChanged")
-        return fine
+        return grid
 
     def _add_point(self, position):
         sample_view = HWR.beamline.sample_view
@@ -441,6 +504,27 @@ def rotated_omega(omega, limits=(None, None)):
     return omega + 90
 
 
+def tip_mesh_rect(length, width, towards, margin=0.0):
+    """(left, top, width, height) in mm on screen, from the loop tip, of a
+    mesh length along the sample (towards: "up", "down", "left" or "right"
+    on screen from the tip), margin beyond the tip, and width across it,
+    centred on the tip."""
+    along = length + margin
+    if towards in ("up", "down"):
+        top = -length if towards == "up" else -margin
+        return -width / 2, top, width, along
+    if towards in ("left", "right"):
+        left = -length if towards == "left" else -margin
+        return left, -width / 2, along, width
+    msg = f"Unknown direction {towards!r}"
+    raise ValueError(msg)
+
+
+def cells_to_cover(size, cell):
+    """Number of cells of size cell to cover size (at least one)."""
+    return max(1, math.ceil(size / cell - 1e-6))
+
+
 def cell_pitch_mm(grid):
     """(horizontal, vertical) distance in mm between the centres of adjacent
     cells: the cell size plus the space between cells, both in micrometre (the
@@ -466,6 +550,17 @@ def cell_offset_mm(grid, col, row):
     the top left corner of the grid."""
     pitch_x, pitch_y = cell_pitch_mm(grid)
     return (col + 0.5) * pitch_x, (row + 0.5) * pitch_y
+
+
+def _newest_point(sample_view):
+    """The point (centred position) added last to the sample view, or None."""
+    points = [s for s in sample_view.get_shapes() if getattr(s, "t", "") == "P"]
+
+    def number(point):
+        digits = "".join(c for c in str(point.id) if c.isdigit())
+        return int(digits) if digits else -1
+
+    return max(points, key=number, default=None)
 
 
 def _omega_limits():
