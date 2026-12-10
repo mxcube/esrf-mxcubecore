@@ -19,6 +19,7 @@ meshes show their results on their grid.
 import copy
 import logging
 import math
+import os
 import random
 import time
 
@@ -64,6 +65,8 @@ MOVE_TOLERANCE = 0.002
 MESH_OSC_RANGE = 0.0
 DATA_SET_IMAGES = 1800
 DATA_SET_OSC_RANGE = 0.1
+# Time for the detector to finish saving after a fast mesh scan
+DETECTOR_TIMEOUT = 60.0
 # The fine mesh extends this many beam sizes in each direction from the best
 # cell of the first mesh: 2 * FINE_MESH_HALF_SIZE + 1 cells a side
 FINE_MESH_HALF_SIZE = 5
@@ -74,6 +77,14 @@ class TestCenterAndCollectUserCollectionParameters(BaseModel):
         False,
         title="Simulate",
         description="Made up hits, nothing exposed (the motors still move)",
+    )
+    fast_mesh: bool = Field(
+        True,
+        title="Fast mesh",
+        description=(
+            "Meshes straight on the diffractometer and detector: no LIMS"
+            " record, snapshots or autoprocessing for them"
+        ),
     )
     scan_exp_time: float = Field(
         0.01,
@@ -138,18 +149,26 @@ class TestCenterAndCollectQueueEntry(BaseQueueEntry):
         # 1. Mesh scan
         self._status("Mesh scan")
         mesh = self._mesh_collection(grid)
-        mesh_data = self._run(mesh, simulate=_fake_mesh if params.simulate else None)
+        mesh_data = self._run(
+            mesh,
+            simulate=_fake_mesh if params.simulate else None,
+            fast=params.fast_mesh,
+        )
         col, row, hits = best_mesh_cell(mesh_data)
         log.info("Mesh: most hits (%.0f) in column %d, row %d", hits, col, row)
 
         # 2. Rotate 90 degrees on the best cell, finer mesh around it
         self._status("Fine mesh scan")
         cell = self._cell_position(grid, col - 1, row - 1)
-        cell["omega"] = cell["omega"] + 90
+        cell["omega"] = rotated_omega(cell["omega"], _omega_limits())
         _move(cell)
         fine = self._make_fine_grid(grid)
         fine_dc = self._mesh_collection(fine, "fine_mesh")
-        fine_data = self._run(fine_dc, simulate=_fake_mesh if params.simulate else None)
+        fine_data = self._run(
+            fine_dc,
+            simulate=_fake_mesh if params.simulate else None,
+            fast=params.fast_mesh,
+        )
         col, row, hits = best_mesh_cell(fine_data)
         log.info("Fine mesh: most hits (%.0f) in column %d, row %d", hits, col, row)
 
@@ -201,6 +220,8 @@ class TestCenterAndCollectQueueEntry(BaseQueueEntry):
         dc.run_offline_processing = False
         dc._parent = model.get_parent()  # noqa: SLF001, for the sample node
         dc.lims_group_id = getattr(model.get_parent(), "lims_group_id", None)
+        # set by a queue entry on its model; the fast mesh has no entry
+        dc.lims_session_id = model.lims_session_id
         return dc
 
     def _mesh_collection(self, grid, prefix="mesh"):
@@ -237,23 +258,91 @@ class TestCenterAndCollectQueueEntry(BaseQueueEntry):
         dc.shape = point.id
         return dc
 
-    def _run(self, dc, simulate=None):
+    def _run(self, dc, simulate=None, fast=False):
         """Run the collection dc, or simulate(dc, source_id) to fake it, and
-        return its online processing results {x, y, z}."""
+        return its online processing results {x, y, z}. fast: a mesh run
+        directly on the hardware (see _fast_mesh) when the collect object
+        allows it."""
         pt = dc.acquisitions[0].path_template
         key = collection_key(pt.directory, pt.get_prefix(), pt.run_number)
         if simulate is not None:
             source_id = f"simulated:{key}"
             simulate(dc, source_id, key)
             return _get_data(source_id)
-        entry = DataCollectionQueueEntry(
-            self.get_view(), dc, view_set_queue_entry=False
-        )
-        entry.collect_dc(dc, self.get_view())
+        if fast and not _can_fast_mesh(HWR.beamline.collect):
+            log.warning("Fast mesh not possible here, using a standard mesh")
+            fast = False
+        if fast:
+            self._fast_mesh(dc)
+        else:
+            entry = DataCollectionQueueEntry(
+                self.get_view(), dc, view_set_queue_entry=False
+            )
+            entry.collect_dc(dc, self.get_view())
         prefix = HWR.beamline.collect.get_property("stream_appendix_source", "online")
         return _wait_for_results(
             f"{prefix}:{key}", dc.acquisitions[0].acquisition_parameters.num_images
         )
+
+    def _fast_mesh(self, dc):
+        """Mesh scan of dc driven directly on the collect object, as the SSX
+        collections do: no LIMS record, snapshots, input files or
+        autoprocessing, and the diffractometer stays in the data collection
+        phase between scans. The images are saved and streamed (with the
+        stream appendix, for the online processing) as in a standard mesh.
+        """
+        collect = HWR.beamline.collect
+        detector = HWR.beamline.detector
+        acq = dc.acquisitions[0]
+        ap = acq.acquisition_parameters
+        pt = acq.path_template
+        params = qmo.to_collect_dict(
+            dc, self.get_data_model().get_sample_node(), ap.centred_position
+        )[0]
+        n_images = ap.num_images
+        start = ap.osc_start
+        end = start + ap.osc_range * n_images
+        # the diffractometer gets the time of the whole mesh
+        total_time = (ap.exp_time + detector.get_deadtime()) * n_images
+        image_file = os.path.join(
+            pt.directory,
+            f"{pt.get_prefix()}_{pt.run_number}_0001."
+            f"{collect.bl_config.detector_fileext}",
+        )
+        log.info("Fast mesh %s: %d images", pt.get_prefix(), n_images)
+
+        collect.create_directories(pt.directory, pt.process_directory)
+        collect.set_helical(False)
+        collect.set_fast_characterisation(False)
+        collect.set_mesh_scan_parameters(
+            ap.num_lines, n_images, ap.centred_position, ap.mesh_range
+        )
+        collect.set_mesh(True)
+        try:
+            collect.set_stream_appendix(params, num_images=n_images)
+            collect.do_prepare_oscillation(start, end, total_time)
+            collect.open_safety_shutter()
+            try:
+                HWR.beamline.beam.wait_for_beam()
+            except AttributeError:
+                pass
+            collect.prepare_acquisition(
+                0, start, ap.osc_range, ap.exp_time, 1, n_images, ""
+            )
+            collect.set_detector_filenames(True, 1, start, image_file, True)
+            collect.start_acquisition(ap.exp_time, 1, True, True)
+            try:
+                collect.oscil(start, end, total_time, n_images)
+                detector.wait_ready(DETECTOR_TIMEOUT)
+            except BaseException:
+                detector.stop_acquisition()
+                raise
+        finally:
+            # as after a standard collection: wait for the diffractometer,
+            # close the fast shutter, back light back
+            collect.data_collection_cleanup()
+            collect.set_mesh(False)
+            collect.clear_stream_appendix()
 
     # -- geometry --------------------------------------------------------------
 
@@ -333,6 +422,25 @@ def best_mesh_cell(data):
     return round(xs[i]), round(ys[i]), zs[i]
 
 
+def reached(name, current, target, tolerance=MOVE_TOLERANCE):
+    """Whether motor name at current is at target; omega modulo 360 degrees
+    (the MD2 reads 89.99 when sent to 449.99)."""
+    difference = current - target
+    if name == "omega":
+        difference = (difference + 180) % 360 - 180
+    return abs(difference) <= tolerance
+
+
+def rotated_omega(omega, limits=(None, None)):
+    """omega + 90, or omega - 90 when that is out of the limits (low, high,
+    None when not limited): either gives the view at a right angle."""
+    low, high = limits
+    for angle in (omega + 90, omega - 90):
+        if (low is None or angle >= low) and (high is None or angle <= high):
+            return angle
+    return omega + 90
+
+
 def cell_pitch_mm(grid):
     """(horizontal, vertical) distance in mm between the centres of adjacent
     cells: the cell size plus the space between cells, both in micrometre (the
@@ -360,6 +468,17 @@ def cell_offset_mm(grid, col, row):
     return (col + 0.5) * pitch_x, (row + 0.5) * pitch_y
 
 
+def _omega_limits():
+    """Limits (low, high) of omega, (None, None) when not known."""
+    try:
+        low, high = HWR.beamline.diffractometer.omega.get_limits()
+    except Exception:  # noqa: BLE001
+        return None, None
+    if low is None or high is None or low >= high:
+        return None, None
+    return low, high
+
+
 def _screen_offset(dx_mm, dy_mm):
     """Screen position of the point (dx_mm, dy_mm) from the beam."""
     beam_x, beam_y = HWR.beamline.beam.get_beam_position_on_screen()
@@ -377,7 +496,7 @@ def _move(position, timeout=MOVE_TIMEOUT):
     while True:
         current = diffractometer.get_value_motors(list(target))
         if all(
-            current.get(name) is None or abs(current[name] - value) <= MOVE_TOLERANCE
+            current.get(name) is None or reached(name, current[name], value)
             for name, value in target.items()
         ):
             return
@@ -385,6 +504,31 @@ def _move(position, timeout=MOVE_TIMEOUT):
             msg = f"Motors did not reach {target}, at {current}"
             raise TimeoutError(msg)
         gevent.sleep(0.05)
+
+
+def _can_fast_mesh(collect):
+    """Whether the collect object has what _fast_mesh drives (the ESRF
+    multi-collect objects do)."""
+    return all(
+        hasattr(collect, name)
+        for name in (
+            "create_directories",
+            "set_mesh_scan_parameters",
+            "set_mesh",
+            "set_helical",
+            "set_fast_characterisation",
+            "set_stream_appendix",
+            "clear_stream_appendix",
+            "do_prepare_oscillation",
+            "open_safety_shutter",
+            "prepare_acquisition",
+            "set_detector_filenames",
+            "start_acquisition",
+            "oscil",
+            "data_collection_cleanup",
+            "bl_config",
+        )
+    )
 
 
 def _current(hardware_object, default):
