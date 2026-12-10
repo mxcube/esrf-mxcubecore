@@ -98,9 +98,11 @@ class DataPublisherClient:
         return live
 
     def get_description(self, source_id: str) -> SourceDescription:
-        return SourceDescription.model_validate_json(
-            self.redis.get(description_key(source_id))
-        )
+        """Description of a source; KeyError if it is not registered (yet)."""
+        raw = self.redis.get(description_key(source_id))
+        if raw is None:
+            raise KeyError(source_id)
+        return SourceDescription.model_validate_json(raw)
 
     def update_description(self, source_id: str, **values) -> SourceDescription:
         desc = self.get_description(source_id).model_copy(update=values)

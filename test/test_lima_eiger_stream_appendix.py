@@ -9,28 +9,44 @@ import pytest
 from mxcubecore.HardwareObjects.LimaEigerDetector import LimaEigerDetector
 from mxcubecore.model.data_publisher import StreamAppendix
 
-PATH = "/stream/api/1.8.0/config/header_appendix"
+PREFIX = "/stream/api/1.8.0/config/"
 
 
 @pytest.fixture
 def simplon():
-    """Minimal SIMPLON: GET/PUT stream/config/header_appendix."""
-    state = {"value": "", "puts": []}
+    """Minimal SIMPLON: GET/PUT stream/config/{header_appendix,mode,header_detail}."""
+    state = {
+        "value": "",
+        "puts": [],
+        "config": {"mode": "disabled", "header_detail": "basic"},
+        "config_puts": [],
+    }
+
+    def key_of(path):
+        key = path[len(PREFIX) :] if path.startswith(PREFIX) else None
+        return key if key in ("header_appendix", *state["config"]) else None
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path != PATH:
+            key = key_of(self.path)
+            if key is None:
                 self.send_error(404)
                 return
-            self._json({"value": state["value"], "value_type": "string"})
+            value = state["value"] if key == "header_appendix" else state["config"][key]
+            self._json({"value": value, "value_type": "string"})
 
         def do_PUT(self):
-            if self.path != PATH:
+            key = key_of(self.path)
+            if key is None:
                 self.send_error(404)
                 return
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            state["value"] = body["value"]
-            state["puts"].append(body)
+            if key == "header_appendix":
+                state["value"] = body["value"]
+                state["puts"].append(body)
+            else:
+                state["config"][key] = body["value"]
+                state["config_puts"].append((key, body["value"]))
             self._json([])
 
         def _json(self, data):
@@ -85,3 +101,32 @@ def test_not_configured_or_unreachable():
     det = _detector(simplon_host="127.0.0.1:9", simplon_timeout=0.5)
     assert not det.set_stream_appendix({"dp_source": "a"})  # logged, not raised
     assert det.get_stream_appendix() is None
+
+
+def test_appendix_enables_stream(simplon):
+    det = _detector(simplon_host=simplon["host"])
+    assert det.set_stream_appendix({"dp_source": "a"})
+    assert simplon["config"] == {"mode": "enabled", "header_detail": "all"}
+    assert simplon["config_puts"] == [("mode", "enabled"), ("header_detail", "all")]
+
+    assert det.set_stream_appendix({"dp_source": "b"})  # already enabled: no PUT
+    assert det.clear_stream_appendix()  # clearing does not touch the stream
+    assert len(simplon["config_puts"]) == 2
+
+
+def test_enable_stream_configuration(simplon):
+    det = _detector(simplon_host=simplon["host"], simplon_header_detail="basic")
+    assert det.enable_stream()
+    assert simplon["config_puts"] == [("mode", "enabled")]
+
+    simplon["config"]["mode"] = "disabled"
+    det = _detector(simplon_host=simplon["host"], simplon_enable_stream=False)
+    assert not det.enable_stream()
+    assert det.set_stream_appendix({"dp_source": "a"})
+    assert simplon["config"]["mode"] == "disabled"
+
+
+def test_enable_stream_not_configured_or_unreachable():
+    assert not _detector().enable_stream()
+    det = _detector(simplon_host="127.0.0.1:9", simplon_timeout=0.5)
+    assert not det.enable_stream()

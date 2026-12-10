@@ -51,6 +51,13 @@ def test_mesh_appendix_vertical_head(collect, beamline, monkeypatch):
     assert (app.kind, app.columns, app.rows, app.lines) == ("mesh", 3, 4, "columns")
 
 
+def test_appendix_carries_sample_view_shape(collect):
+    """The sample view shape of the collection goes to the appendix."""
+    params = {**_params(), "sample_view_shape": "L2"}
+    assert collect.get_stream_appendix(params).shape == "L2"
+    assert collect.get_stream_appendix(_params()).shape == ""
+
+
 def test_no_appendix_without_fileinfo_or_when_disabled(collect, monkeypatch):
     assert collect.get_stream_appendix({}) is None
     monkeypatch.setattr(

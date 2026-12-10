@@ -238,8 +238,53 @@ class LimaEigerDetector(AbstractDetector):
 
         return f"{host}/{subsystem}/api/{api}/{section}/{key}"
 
+    def _simplon_timeout(self) -> float:
+        return float(self.get_property("simplon_timeout", 2.0))
+
+    def enable_stream(self) -> bool:
+        """Enable the SIMPLON stream interface, if it is not already.
+        Sets stream/config/mode to "enabled" and header_detail to the
+        simplon_header_detail property ("all" by default), like
+        ``mxstreamwatch detector <host> enable-stream``. Does nothing when
+        simplon_enable_stream is false.
+        Returns:
+            (bool): True if the stream is enabled, False otherwise.
+        """
+        if not self.get_property("simplon_enable_stream", True):
+            return False
+
+        wanted = {
+            "mode": "enabled",
+            "header_detail": self.get_property("simplon_header_detail", "all"),
+        }
+
+        for key, value in wanted.items():
+            url = self._simplon_url("stream", "config", key)
+
+            if url is None:
+                return False
+            try:
+                response = requests.get(url, timeout=self._simplon_timeout())
+                response.raise_for_status()
+
+                if response.json().get("value") == value:
+                    continue
+
+                response = requests.put(
+                    url, json={"value": value}, timeout=self._simplon_timeout()
+                )
+                response.raise_for_status()
+            except (requests.RequestException, ValueError) as exc:
+                self.log.warning("Could not set stream %s to %r: %s", key, value, exc)
+                return False
+
+            self.log.info("Stream %s set to %r", key, value)
+
+        return True
+
     def set_stream_appendix(self, appendix: StreamAppendix | dict | str | None) -> bool:
-        """Set the SIMPLON stream header appendix.
+        """Set the SIMPLON stream header appendix. Enables the stream first
+        (see enable_stream), unless the appendix is cleared.
         Args:
             appendix (StreamAppendix, dict, str): The appendix, None clears it.
         Returns:
@@ -253,11 +298,12 @@ class LimaEigerDetector(AbstractDetector):
 
         text = stream_appendix_text(appendix)
 
+        if text:
+            self.enable_stream()
+
         try:
             response = requests.put(
-                url,
-                json={"value": text},
-                timeout=float(self.get_property("simplon_timeout", 2.0)),
+                url, json={"value": text}, timeout=self._simplon_timeout()
             )
             response.raise_for_status()
         except requests.RequestException as exc:
@@ -278,9 +324,7 @@ class LimaEigerDetector(AbstractDetector):
         if url is None:
             return None
         try:
-            response = requests.get(
-                url, timeout=float(self.get_property("simplon_timeout", 2.0))
-            )
+            response = requests.get(url, timeout=self._simplon_timeout())
             response.raise_for_status()
         except (requests.RequestException, ValueError) as exc:
             self.log.warning("Could not read the stream header appendix: %s", exc)

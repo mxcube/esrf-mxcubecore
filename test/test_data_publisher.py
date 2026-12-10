@@ -216,3 +216,11 @@ def test_stream_appendix():
     assert StreamAppendix.model_validate_json(app.to_header()) == app
     with pytest.raises(ValueError):
         StreamAppendix(dp_source="a", kind="spiral")
+
+
+def test_unregistered_source(publisher, client, caplog):
+    """A source not registered (yet) has no description, without a warning."""
+    with pytest.raises(KeyError):
+        client.get_description("not_there")
+    assert publisher.get_description("not_there") == []
+    assert "bad description" not in caplog.text

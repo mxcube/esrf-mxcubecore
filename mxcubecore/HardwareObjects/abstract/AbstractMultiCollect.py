@@ -482,6 +482,7 @@ class AbstractMultiCollect(object):
             lines=lines,
             first_image=first_image,
             stop=stop,
+            shape=str(data_collect_parameters.get("sample_view_shape") or ""),
         )
 
     def set_stream_appendix(

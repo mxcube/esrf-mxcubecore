@@ -2732,6 +2732,12 @@ def addXrayCentring(parent_node, **centring_parameters):
 #
 # Collect hardware object utility function.
 #
+def _shape_id(shape) -> str:
+    """Sample view shape id, "" when there is none (None, "" or -1)."""
+    shape = "" if shape is None else str(shape)
+    return "" if shape in ("", "-1") else shape
+
+
 def to_collect_dict(data_collection, sample, centred_pos=None):
     """ return [{'comment': '',
           'helical': 0,
@@ -2791,6 +2797,8 @@ def to_collect_dict(data_collection, sample, centred_pos=None):
             },
             "in_queue": acq_params.in_queue,
             "in_interleave": acq_params.in_interleave,
+            # Sample view shape (grid, line or point id) the collection is on
+            "sample_view_shape": _shape_id(data_collection.shape),
             "detector_binning_mode": acq_params.detector_binning_mode,
             "detector_roi_mode": acq_params.detector_roi_mode,
             "shutterless": acq_params.shutterless,
