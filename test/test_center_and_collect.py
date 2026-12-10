@@ -6,11 +6,8 @@ import pytest
 
 from mxcubecore.queue_entry.test_center_and_collect import (
     _current,
-    best_line_point,
     best_mesh_cell,
     cell_offset_mm,
-    interpolate_position,
-    line_layout,
     mesh_range_mm,
 )
 
@@ -36,22 +33,6 @@ def test_best_mesh_cell():
         best_mesh_cell({"x": [], "y": [], "z": None})
 
 
-def test_best_line_point():
-    assert best_line_point({"x": [2, 1, 3], "y": [9, 4, 30]}) == (3, 30)
-    with pytest.raises(ValueError, match="No line scan results"):
-        best_line_point({})
-
-
-def test_interpolate_position():
-    p1 = {"phiy": 0.0, "sampx": 1.0, "omega": 90.0, "kappa": None}
-    p2 = {"phiy": 1.0, "sampx": 3.0, "omega": 90.0, "kappa": None}
-    assert interpolate_position(p1, p2, 0.25) == {
-        "phiy": 0.25,
-        "sampx": 1.5,
-        "omega": 90.0,
-    }
-
-
 def test_cell_offset_mm():
     """Cell centres from the top left corner, cell sizes in micrometre
     (independent of the zoom the grid was drawn at)."""
@@ -59,12 +40,6 @@ def test_cell_offset_mm():
     assert cell_offset_mm(_grid(), 3, 2) == pytest.approx((0.07, 0.025))
     spaced = _grid(h_space=5, v_space=2)
     assert cell_offset_mm(spaced, 3, 2) == pytest.approx((0.0875, 0.03))
-
-
-def test_line_layout():
-    """The line crosses the rotation axis with the grid's cells that way."""
-    assert line_layout(_grid()) == (3, pytest.approx(0.01), "y")  # horizontal axis
-    assert line_layout(_grid(), chi_angle=90) == (4, pytest.approx(0.02), "x")
 
 
 def test_current_value():

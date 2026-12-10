@@ -2,17 +2,18 @@
 
 1. Mesh scan of the grid drawn in the sample view; the cell with the most
    hits gives the crystal position seen from the front.
-2. Rotate omega by 90 degrees and scan a line through that cell, across the
-   rotation axis, with the step and number of points of the grid in that
-   direction; the point with the most hits gives the depth.
-3. Collect a data set (1800 images of 0.1 degree, 180 degrees) on that point.
+2. Rotate omega by 90 degrees, centred on that cell, and scan a finer mesh of
+   beam sized cells, FINE_MESH_HALF_SIZE beam sizes in each direction from
+   it; the cell with the most hits gives the crystal position seen from the
+   side.
+3. Collect a data set (1800 images of 0.1 degree, 180 degrees) on that cell.
 
 The hits come from the online processing published on the data publisher
 (mxstreamwatch: source ``<stream_appendix_source>:<collection key>``), or, with
 ``simulate``, are made up: nothing is exposed, but the motors move.
 
-The line and the best point are added to the sample view; the line scan
-results are shown on the line as beam sized rectangles.
+The fine mesh grid and the best point are added to the sample view; both
+meshes show their results on their grid.
 """
 
 import copy
@@ -61,9 +62,11 @@ MOVE_TOLERANCE = 0.002
 # Oscillation (degree) per image of the scans and the data set: the mesh is
 # still images (the diffractometer gets the oscillation of all the images)
 MESH_OSC_RANGE = 0.0
-LINE_OSC_RANGE = 0.1
 DATA_SET_IMAGES = 1800
 DATA_SET_OSC_RANGE = 0.1
+# The fine mesh extends this many beam sizes in each direction from the best
+# cell of the first mesh: 2 * FINE_MESH_HALF_SIZE + 1 cells a side
+FINE_MESH_HALF_SIZE = 5
 
 
 class TestCenterAndCollectUserCollectionParameters(BaseModel):
@@ -76,7 +79,7 @@ class TestCenterAndCollectUserCollectionParameters(BaseModel):
         0.01,
         gt=0,
         lt=10,
-        title="Mesh and line exposure time",
+        title="Mesh exposure time",
         json_schema_extra={"unit": "s"},
     )
     exp_time: float = Field(
@@ -114,7 +117,7 @@ class TestCenterAndCollectQueueModel(qmo.DataCollection):
 
 
 class TestCenterAndCollectQueueEntry(BaseQueueEntry):
-    """Mesh, 90 degree line scan, then a data collection on the best point."""
+    """Mesh, 90 degree finer mesh, then a data collection on the best cell."""
 
     QMO = TestCenterAndCollectQueueModel
     DATA_MODEL = TestCenterAndCollectTaskParameters
@@ -139,22 +142,19 @@ class TestCenterAndCollectQueueEntry(BaseQueueEntry):
         col, row, hits = best_mesh_cell(mesh_data)
         log.info("Mesh: most hits (%.0f) in column %d, row %d", hits, col, row)
 
-        # 2. Rotate 90 degrees, line through the best cell across the axis
-        self._status("Line scan")
+        # 2. Rotate 90 degrees on the best cell, finer mesh around it
+        self._status("Fine mesh scan")
         cell = self._cell_position(grid, col - 1, row - 1)
         cell["omega"] = cell["omega"] + 90
         _move(cell)
-        line = self._make_line(grid)
-        line_dc = self._line_collection(line)
-        line_data = self._run(line_dc, simulate=_fake_line if params.simulate else None)
-        n_points = line_dc.acquisitions[0].acquisition_parameters.num_images
-        index, hits = best_line_point(line_data)
-        log.info("Line: most hits (%.0f) at point %d of %d", hits, index, n_points)
+        fine = self._make_fine_grid(grid)
+        fine_dc = self._mesh_collection(fine, "fine_mesh")
+        fine_data = self._run(fine_dc, simulate=_fake_mesh if params.simulate else None)
+        col, row, hits = best_mesh_cell(fine_data)
+        log.info("Fine mesh: most hits (%.0f) in column %d, row %d", hits, col, row)
 
-        # 3. Data set on the best point of the line
-        p1, p2 = (HWR.beamline.sample_view.get_shape(ref).mpos() for ref in line.refs)
-        t = (index - 1) / (n_points - 1) if n_points > 1 else 0.5
-        best = interpolate_position(p1, p2, t)
+        # 3. Data set on the best cell of the fine mesh
+        best = self._cell_position(fine, col - 1, row - 1)
         _move(best)
         point = self._add_point(best)
         self._status("Collecting")
@@ -203,11 +203,11 @@ class TestCenterAndCollectQueueEntry(BaseQueueEntry):
         dc.lims_group_id = getattr(model.get_parent(), "lims_group_id", None)
         return dc
 
-    def _mesh_collection(self, grid):
+    def _mesh_collection(self, grid, prefix="mesh"):
         params = self.get_data_model().task_data.user_collection_parameters
         n_images = grid.num_cols * grid.num_rows
         dc = self._new_collection(
-            "mesh", "mesh", n_images, params.scan_exp_time, MESH_OSC_RANGE
+            prefix, "mesh", n_images, params.scan_exp_time, MESH_OSC_RANGE
         )
         ap = dc.acquisitions[0].acquisition_parameters
         # mm between the centres of the first and last cells (the grid's
@@ -224,30 +224,6 @@ class TestCenterAndCollectQueueEntry(BaseQueueEntry):
         dc.set_experiment_type(EXPERIMENT_TYPE.MESH)
         dc.shape = grid.id
         dc.grid = grid
-        return dc
-
-    def _line_collection(self, line):
-        params = self.get_data_model().task_data.user_collection_parameters
-        n_points = line.num_points
-        dc = self._new_collection(
-            "line", "default", n_points, params.scan_exp_time, LINE_OSC_RANGE
-        )
-        acq2 = qmo.Acquisition()
-        acq2.acquisition_parameters = copy.deepcopy(
-            dc.acquisitions[0].acquisition_parameters
-        )
-        acq2.path_template = dc.acquisitions[0].path_template
-        dc.acquisitions.append(acq2)
-        sample_view = HWR.beamline.sample_view
-        for acq, ref in zip(dc.acquisitions, line.refs, strict=True):
-            acq.acquisition_parameters.centred_position = sample_view.get_shape(
-                ref
-            ).get_centred_position()
-        dc.acquisitions[0].acquisition_parameters.osc_start = dc.acquisitions[
-            0
-        ].acquisition_parameters.centred_position.omega
-        dc.set_experiment_type(EXPERIMENT_TYPE.HELICAL)
-        dc.shape = line.id
         return dc
 
     def _data_set_collection(self, point, position):
@@ -297,29 +273,39 @@ class TestCenterAndCollectQueueEntry(BaseQueueEntry):
             x, y, return_by_names=True
         )
 
-    def _make_line(self, grid):
-        """Line through the beam across the rotation axis, with the points and
-        step of the grid in that direction, added to the sample view."""
+    def _make_fine_grid(self, grid):
+        """Grid of beam sized cells centred on the beam, FINE_MESH_HALF_SIZE
+        beam sizes in each direction, added to the sample view as if drawn
+        there (cell sizes in micrometre, screen sizes in pixels)."""
         sample_view = HWR.beamline.sample_view
-        n_points, step_mm, axis = line_layout(
-            grid, getattr(sample_view, "chi_angle", 0) or 0
+        beam_w, beam_h = HWR.beamline.beam.get_value()[:2]
+        n_cells = 2 * FINE_MESH_HALF_SIZE + 1
+        half_w, half_h = n_cells * beam_w / 2, n_cells * beam_h / 2
+        top_left = self._screen_offset_position(-half_w, -half_h)
+        centre = self._screen_offset_position(0, 0)
+        fine = sample_view.add_shape_from_mpos(
+            [top_left, centre], _screen_offset(-half_w, -half_h), "G"
         )
-        half = (n_points - 1) / 2 * step_mm
-        ends = (
-            [(-half, 0.0), (half, 0.0)] if axis == "x" else [(0.0, -half), (0.0, half)]
+        ppm = HWR.beamline.diffractometer.get_pixels_per_mm()
+        fine.update_from_dict(
+            {
+                "num_cols": n_cells,
+                "num_rows": n_cells,
+                "cell_width": beam_w * 1000,
+                "cell_height": beam_h * 1000,
+                "cell_h_space": 0,
+                "cell_v_space": 0,
+                "width": n_cells * beam_w * ppm[0],
+                "height": n_cells * beam_h * ppm[1],
+                "cell_count_fun": grid.cell_count_fun,
+                "pixels_per_mm": ppm,
+                "beam_pos": HWR.beamline.beam.get_beam_position_on_screen(),
+                "beam_width": beam_w,
+                "beam_height": beam_h,
+            }
         )
-        points = []
-        for dx_mm, dy_mm in ends:
-            mpos = self._screen_offset_position(dx_mm, dy_mm)
-            points.append(
-                sample_view.add_shape_from_mpos(
-                    [mpos], _screen_offset(dx_mm, dy_mm), "P"
-                )
-            )
-        line = sample_view.add_shape_from_refs([p.id for p in points], "L")
-        line.num_points = n_points
         sample_view.emit("shapesChanged")
-        return line
+        return fine
 
     def _add_point(self, position):
         sample_view = HWR.beamline.sample_view
@@ -347,25 +333,6 @@ def best_mesh_cell(data):
     return round(xs[i]), round(ys[i]), zs[i]
 
 
-def best_line_point(data):
-    """(point, value), point from 1, of the line point with the highest value."""
-    xs, ys = data.get("x") or [], data.get("y") or []
-    if not ys:
-        msg = "No line scan results"
-        raise ValueError(msg)
-    i = max(range(len(ys)), key=ys.__getitem__)
-    return round(xs[i]), ys[i]
-
-
-def interpolate_position(p1, p2, t):
-    """Motor positions at fraction t from p1 to p2 (motors set in both)."""
-    return {
-        name: p1[name] + (p2[name] - p1[name]) * t
-        for name in p1
-        if p1[name] is not None and p2.get(name) is not None
-    }
-
-
 def cell_pitch_mm(grid):
     """(horizontal, vertical) distance in mm between the centres of adjacent
     cells: the cell size plus the space between cells, both in micrometre (the
@@ -391,19 +358,6 @@ def cell_offset_mm(grid, col, row):
     the top left corner of the grid."""
     pitch_x, pitch_y = cell_pitch_mm(grid)
     return (col + 0.5) * pitch_x, (row + 0.5) * pitch_y
-
-
-def line_layout(grid, chi_angle=0):
-    """(points, step in mm, screen axis) of a line across the rotation axis.
-
-    The rotation axis is horizontal on screen, or vertical when chi_angle is
-    set (as in SampleView.get_centred_point_from_coord); the line takes the
-    number of cells and the cell size of the grid across it.
-    """
-    pitch_x, pitch_y = cell_pitch_mm(grid)
-    if chi_angle:
-        return grid.num_cols, pitch_x, "x"
-    return grid.num_rows, pitch_y, "y"
 
 
 def _screen_offset(dx_mm, dy_mm):
@@ -508,29 +462,6 @@ def _fake_mesh(dc, source_id, key):
             u, v = col / max(cols - 1, 1), row / max(rows - 1, 1)
             hits = _peak(math.hypot(u - u0, v - v0), 0.15)
             publish("pub", source_id, {"x": col + 1, "y": row + 1, "z": hits})
-    finally:
-        publish("stop", source_id)
-
-
-def _fake_line(dc, source_id, key):
-    """Hits per point of the line, peaking on a random point."""
-    ap = dc.acquisitions[0].acquisition_parameters
-    n_points = ap.num_images
-    t0 = random.uniform(0.25, 0.75)  # noqa: S311
-    publish(
-        "register",
-        source_id,
-        "Centring line: hits per point",
-        collection=key,
-        axis_labels=["point", "hits"],
-        meta={"shape": dc.shape, "points": n_points},
-    )
-    publish("start", source_id)
-    try:
-        for i in range(n_points):
-            gevent.sleep(ap.exp_time)
-            t = i / max(n_points - 1, 1)
-            publish("pub", source_id, {"x": i + 1, "y": _peak(t - t0, 0.12)})
     finally:
         publish("stop", source_id)
 
