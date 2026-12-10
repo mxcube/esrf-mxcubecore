@@ -180,6 +180,8 @@ class DataPublisher(HardwareObject):
         for source_id in ids:
             try:
                 desc = self.client.get_description(source_id).model_dump()
+            except KeyError:  # not registered (yet)
+                continue
             except (TypeError, ValueError):
                 self.log.warning("Data publisher: bad description for %s", source_id)
                 continue
