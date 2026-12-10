@@ -161,6 +161,9 @@ class StreamAppendix(BaseModel):
     see mesh_position; lines tells if the scan lines are rows or columns.
     first_image offsets the image numbers of a scan split over several
     series; stop=False keeps the source running after the series.
+    shape is the sample view shape (grid or line id) the series is
+    collected on, given to the source as meta["shape"] so that the sample
+    view can show the results on it.
     """
 
     dp_source: str
@@ -175,6 +178,7 @@ class StreamAppendix(BaseModel):
     name: str = ""
     receiver: str = ""
     axis_labels: list[str] | None = None
+    shape: str = ""
 
     model_config = ConfigDict(extra="ignore")
 
