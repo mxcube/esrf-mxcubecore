@@ -88,6 +88,15 @@ def _to_metadata_dict(params: icat_models.IcatDatasetParameters, extra: dict) ->
     return metadata
 
 
+def _add_diagnostics(file_metadata: dict, datacollection_dict: dict) -> None:
+    """Add the collection's "diagnostics" section, if any, to the
+    metadata.json content (e.g. the motor and grid positions and dimensions
+    of a centring task); metadata.json only, not sent to ICAT."""
+    diagnostics = datacollection_dict.get("diagnostics")
+    if diagnostics:
+        file_metadata["diagnostics"] = diagnostics
+
+
 class DataCollectionMetadataGatherer:
     """Assembles the metadata for a finished standard MX data collection, in
     the format expected by ICAT (via pyicat-plus) and metadata.json.
@@ -289,6 +298,8 @@ class DataCollectionMetadataGatherer:
             file_metadata["lims"] = HWR.beamline.lims.get_active_lims().name
         except Exception:
             logger.exception("Failed to read get_active_lims.")
+
+        _add_diagnostics(file_metadata, datacollection_dict)
 
         snapshot_paths = []
         for snapshot_index in range(1, 5):
