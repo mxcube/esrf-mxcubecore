@@ -21,6 +21,7 @@ meshes show their results on their grid.
 """
 
 import copy
+import json
 import logging
 import math
 import os
@@ -150,13 +151,27 @@ class TestCenterAndCollectQueueEntry(BaseQueueEntry):
 
     def execute(self):
         super().execute()
+        self._diagnostics = {}
+        try:
+            self._centre_and_collect()
+        except Exception as error:
+            # what was gathered so far, next to the task's images
+            pt = self.get_data_model().acquisitions[0].path_template
+            self._diagnostics["error"] = f"{type(error).__name__}: {error}"
+            _write_diagnostics(pt, self._diagnostics)
+            raise
+
+    def _centre_and_collect(self):
         model = self.get_data_model()
         params = model.task_data.user_collection_parameters
+        started = time.monotonic()
+        self._diagnostics = diag = _setup_diagnostics(params)
         grid = HWR.beamline.sample_view.get_shape(model.shape)
         if grid is None or getattr(grid, "t", "") != "G":
             # added from the sample list: grid from the loop tip
             grid = self._grid_from_tip()
             model.shape = grid.id
+        diag["grid_source"] = diag.get("grid_source", "drawn")
         if grid.num_cols < 1 or grid.num_rows < 1:
             msg = f"TestCenterAndCollect: empty grid {grid.name}"
             raise QueueExecutionException(msg, self)
@@ -173,6 +188,10 @@ class TestCenterAndCollectQueueEntry(BaseQueueEntry):
         )
         col, row, hits = best_mesh_cell(mesh_data)
         log.info("Mesh: most hits (%.0f) in column %d, row %d", hits, col, row)
+        diag["mesh"] = _mesh_diagnostics(grid, mesh, mesh_data, col, row, hits)
+        diag["mesh"]["seconds"] = round(time.monotonic() - started, 1)
+        _write_diagnostics(mesh.acquisitions[0].path_template, diag)
+        step = time.monotonic()
 
         # 2. Rotate 90 degrees on the best cell, finer mesh around it
         self._status("Fine mesh scan")
@@ -188,6 +207,11 @@ class TestCenterAndCollectQueueEntry(BaseQueueEntry):
         )
         col, row, hits = best_mesh_cell(fine_data)
         log.info("Fine mesh: most hits (%.0f) in column %d, row %d", hits, col, row)
+        diag["rotated_to"] = _plain(cell)
+        diag["fine_mesh"] = _mesh_diagnostics(fine, fine_dc, fine_data, col, row, hits)
+        diag["fine_mesh"]["seconds"] = round(time.monotonic() - step, 1)
+        _write_diagnostics(fine_dc.acquisitions[0].path_template, diag)
+        step = time.monotonic()
 
         # 3. Data set on the best cell of the fine mesh
         best = self._cell_position(fine, col - 1, row - 1)
@@ -195,6 +219,15 @@ class TestCenterAndCollectQueueEntry(BaseQueueEntry):
         point = self._add_point(best)
         self._status("Collecting")
         data_set = self._data_set_collection(point, best)
+        diag["data_set"] = {
+            "point": point.name,
+            "position": _plain(best),
+            "osc_start": data_set.acquisitions[0].acquisition_parameters.osc_start,
+            "centring_seconds": round(time.monotonic() - step, 1),
+        }
+        # written to the data set's metadata.json (ICAT LIMS), section
+        # "diagnostics"
+        data_set.diagnostics = _plain(diag)
         self._run(data_set, simulate=_fake_data_set if params.simulate else None)
         self._status("Done")
 
@@ -400,15 +433,28 @@ class TestCenterAndCollectQueueEntry(BaseQueueEntry):
         else from where the sample is."""
         sample_view = HWR.beamline.sample_view
         tip = _newest_point(sample_view)
+        diag = getattr(self, "_diagnostics", {})
+        diag["grid_source"] = "loop_tip"
         if tip is None:
             log.warning("No centred point on the loop tip, using the current position")
+            diag["tip"] = {"point": None, "position": _plain(_positions())}
         else:
             log.info("Grid from the loop tip, %s", tip.name)
             _move(tip.mpos())
+            diag["tip"] = {"point": tip.name, "position": _plain(tip.mpos())}
         head = getattr(HWR.beamline.diffractometer, "head_orientation", None)
         towards = TIP_MESH_TOWARDS.get(head or "horizontal", "right")
         left, top, width, height = tip_mesh_rect(
             TIP_MESH_LENGTH, TIP_MESH_WIDTH, towards, TIP_MESH_MARGIN
+        )
+        diag["tip"].update(
+            {
+                "towards": towards,
+                "length_mm": TIP_MESH_LENGTH,
+                "margin_mm": TIP_MESH_MARGIN,
+                "width_mm": TIP_MESH_WIDTH,
+                "rect_mm": [left, top, width, height],
+            }
         )
         beam_w, beam_h = HWR.beamline.beam.get_value()[:2]
         cell_counting = getattr(
@@ -550,6 +596,119 @@ def cell_offset_mm(grid, col, row):
     the top left corner of the grid."""
     pitch_x, pitch_y = cell_pitch_mm(grid)
     return (col + 0.5) * pitch_x, (row + 0.5) * pitch_y
+
+
+def diagnostics_path(path_template):
+    """File for the diagnostics of a collection, next to its images; not
+    metadata.json, which the data set in the same directory writes."""
+    return os.path.join(
+        path_template.directory,
+        f"{path_template.get_prefix()}_{path_template.run_number}_diagnostics.json",
+    )
+
+
+def _write_diagnostics(path_template, diag):
+    """Write the diagnostics gathered so far next to a collection's images
+    (at diagnostics_path); a failure is only logged."""
+    path = diagnostics_path(path_template)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(_plain(diag), f, indent=4)
+        logging.getLogger("HWR").info("Wrote centring diagnostics to %s", path)
+    except Exception:  # noqa: BLE001
+        logging.getLogger("HWR").warning(
+            "Could not write diagnostics to %s", path, exc_info=True
+        )
+
+
+def _plain(value):
+    """value with JSON types only (for metadata.json), floats rounded."""
+    if isinstance(value, dict):
+        return {str(k): _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    if isinstance(value, bool) or value is None or isinstance(value, (int, str)):
+        return value
+    if isinstance(value, float):
+        return round(value, 6)
+    try:
+        return round(float(value), 6)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _positions():
+    """Current motor positions of the sample view, {} without them."""
+    try:
+        return HWR.beamline.sample_view.get_positions()
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _setup_diagnostics(params):
+    """Beamline and task settings, for metadata.json."""
+    diag = {
+        "task": "TestCenterAndCollect",
+        "simulate": params.simulate,
+        "fast_mesh": params.fast_mesh,
+        "scan_exp_time": params.scan_exp_time,
+        "exp_time": params.exp_time,
+        "start_position": _positions(),
+    }
+    try:
+        beam_w, beam_h = HWR.beamline.beam.get_value()[:2]
+        diag["beam_size_mm"] = [beam_w, beam_h]
+        diag["beam_position_px"] = HWR.beamline.beam.get_beam_position_on_screen()
+    except Exception:  # noqa: BLE001
+        log.debug("No beam size for the diagnostics", exc_info=True)
+    diffractometer = HWR.beamline.diffractometer
+    try:
+        diag["pixels_per_mm"] = diffractometer.get_pixels_per_mm()
+    except Exception:  # noqa: BLE001
+        log.debug("No pixels per mm for the diagnostics", exc_info=True)
+    diag["head_orientation"] = getattr(diffractometer, "head_orientation", None)
+    diag["chi_angle"] = getattr(HWR.beamline.sample_view, "chi_angle", None)
+    return diag
+
+
+def _grid_diagnostics(grid):
+    """Position and dimensions of a grid, for metadata.json."""
+    cpos = grid.get_centred_positions()
+    pitch_x, pitch_y = cell_pitch_mm(grid)
+    return {
+        "id": grid.id,
+        "name": grid.name,
+        "columns": grid.num_cols,
+        "rows": grid.num_rows,
+        "cell_um": [grid.cell_width, grid.cell_height],
+        "cell_space_um": [grid.cell_h_space, grid.cell_v_space],
+        "cell_pitch_mm": [pitch_x, pitch_y],
+        "size_mm": [grid.num_cols * pitch_x, grid.num_rows * pitch_y],
+        "cell_count_fun": grid.cell_count_fun,
+        "screen_coord_px": list(grid.screen_coord or []),
+        "top_left": cpos[0].as_dict(),
+        "centre": cpos[-1].as_dict(),
+    }
+
+
+def _mesh_diagnostics(grid, dc, data, col, row, hits):
+    """Grid, scan and best cell of a mesh, for metadata.json."""
+    ap = dc.acquisitions[0].acquisition_parameters
+    pt = dc.acquisitions[0].path_template
+    return {
+        "grid": _grid_diagnostics(grid),
+        "prefix": pt.get_prefix(),
+        "images": ap.num_images,
+        "lines": ap.num_lines,
+        "mesh_range_mm": ap.mesh_range,
+        "osc_start": ap.osc_start,
+        "osc_range": ap.osc_range,
+        "exp_time": ap.exp_time,
+        "first_cell_position": ap.centred_position.as_dict(),
+        "results": len(data.get("x") or []),
+        "best_cell": {"column": col, "row": row, "hits": hits},
+    }
 
 
 def _newest_point(sample_view):

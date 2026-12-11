@@ -8,6 +8,7 @@ from pyicat_plus.client import models as icat_models  # noqa: E402
 
 from mxcubecore.HardwareObjects.ICATLIMS import (  # noqa: E402
     ICATLIMS,
+    _add_diagnostics,
     _to_metadata_dict,
 )
 
@@ -81,3 +82,22 @@ def test_write_metadata_json_keeps_native_types(params, tmp_path):
     assert written["complete"] is True
     assert written["MX_numberOfImages"] == 3600
     assert written["MX_transmission"] == 12.5
+
+
+def test_add_diagnostics(params, tmp_path):
+    """A collection's diagnostics become their own metadata.json section;
+    without them nothing is added."""
+    file_metadata = _to_metadata_dict(params, {})
+    _add_diagnostics(file_metadata, {})
+    assert "diagnostics" not in file_metadata
+
+    diagnostics = {"mesh": {"grid": {"columns": 10, "rows": 25}}}
+    _add_diagnostics(file_metadata, {"diagnostics": diagnostics})
+    gathered = {
+        "directory": tmp_path,
+        "file_metadata": file_metadata,
+        "snapshot_paths": [],
+    }
+    ICATLIMS.__new__(ICATLIMS)._write_metadata(gathered)
+    written = json.loads((tmp_path / "metadata.json").read_text())
+    assert written["diagnostics"] == diagnostics

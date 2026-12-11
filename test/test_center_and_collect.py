@@ -247,3 +247,46 @@ def test_cells_to_cover():
     assert cells_to_cover(0.2, 0.01) == 20
     assert cells_to_cover(0.1, 0.03) == 4
     assert cells_to_cover(0.001, 0.05) == 1
+
+
+def test_plain():
+    """Diagnostics are made JSON-only for metadata.json."""
+    import json
+
+    from mxcubecore.queue_entry.test_center_and_collect import _plain
+
+    class Odd:
+        def __str__(self):
+            return "odd"
+
+    value = {1: (0.1234567891, True, None), "s": [Odd(), "x"], "n": 3}
+    plain = _plain(value)
+    assert plain == {"1": [0.123457, True, None], "s": ["odd", "x"], "n": 3}
+    json.dumps(plain)
+
+
+def test_write_diagnostics(tmp_path):
+    """Diagnostics go next to the collection's images, named after them, as
+    JSON; an unwritable place is only logged."""
+    import json
+    from types import SimpleNamespace
+
+    from mxcubecore.queue_entry.test_center_and_collect import (
+        _write_diagnostics,
+        diagnostics_path,
+    )
+
+    pt = SimpleNamespace(
+        directory=str(tmp_path / "raw"),
+        run_number=2,
+        get_prefix=lambda: "mesh_sample",
+    )
+    path = diagnostics_path(pt)
+    assert path == str(tmp_path / "raw" / "mesh_sample_2_diagnostics.json")
+    _write_diagnostics(pt, {"mesh": {"columns": 3, "size_mm": (0.1, 0.2)}})
+    with open(path) as f:
+        assert json.load(f) == {"mesh": {"columns": 3, "size_mm": [0.1, 0.2]}}
+
+    (tmp_path / "file").write_text("")
+    pt.directory = str(tmp_path / "file" / "raw")
+    _write_diagnostics(pt, {})  # no exception

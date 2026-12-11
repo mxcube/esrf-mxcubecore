@@ -2854,6 +2854,12 @@ def to_collect_dict(data_collection, sample, centred_pos=None):
         }
     ]
 
+    # extra metadata.json section (ICAT LIMS), e.g. the centring diagnostics
+    # of a task; only when set, as some LIMS send the whole dict on
+    diagnostics = getattr(data_collection, "diagnostics", None)
+    if diagnostics:
+        result[0]["diagnostics"] = diagnostics
+
     return result
 
 
