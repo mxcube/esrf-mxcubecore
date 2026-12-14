@@ -488,7 +488,13 @@ class AbstractDiffractometer(HardwareObject):
         return {**positions, **kgeo.t_to_motors(t2, directions)}
 
     def calibrate_kappa(
-        self, angles, centre=None, save=True, step_cb=None, zoom_levels=()
+        self,
+        angles,
+        centre=None,
+        save=True,
+        step_cb=None,
+        zoom_levels=(),
+        image_cb=None,
     ):
         """Calibrate the kappa and phi axes with a ball tipped pin.
 
@@ -507,6 +513,9 @@ class AbstractDiffractometer(HardwareObject):
                 (phiy, sampx, sampy) [mm], predicted None if no model yet.
             zoom_levels: zoom values to centre at, coarse to fine, for the
                 default centring. Empty: current zoom.
+            image_cb: for the default centring, called as
+                image_cb(kappa, phi, zoom, round, image, omega, point) for
+                each analysed image.
 
         Returns:
             KappaGeometry (rms in mm).
@@ -520,8 +529,7 @@ class AbstractDiffractometer(HardwareObject):
             raise RuntimeError(msg)
         if self.get_phase() != DiffractometerPhase.CENTRE:
             self.set_phase(DiffractometerPhase.CENTRE, timeout=120)
-        if centre is None:
-            centre = partial(self._centre_pin, zoom_levels)
+        default_centre = centre is None
         directions = self._kappa_directions()
         start = self._kappa_positions()
         zoom = getattr(self, "zoom", None)
@@ -533,6 +541,9 @@ class AbstractDiffractometer(HardwareObject):
                     samples, start, kappa, phi, directions
                 )
                 self.set_value_motors(target)
+                if default_centre:
+                    cb = partial(image_cb, kappa, phi) if image_cb else None
+                    centre = partial(self._centre_pin, zoom_levels, image_cb=cb)
                 t = kgeo.motors_to_t(centre(), directions)
                 samples.append((kappa, phi, t))
                 self.log.info(
@@ -584,7 +595,14 @@ class AbstractDiffractometer(HardwareObject):
             )
         return {**target, **kgeo.t_to_motors(t2, directions)}, predicted
 
-    def _centre_pin(self, zoom_levels=(), n_points=4, tolerance=0.002, max_rounds=3):
+    def _centre_pin(
+        self,
+        zoom_levels=(),
+        n_points=4,
+        tolerance=0.002,
+        max_rounds=3,
+        image_cb=None,
+    ):
         """Automatic optical centring of the ball tip at each zoom level;
         repeated at the last one until the correction is below tolerance.
 
@@ -593,6 +611,8 @@ class AbstractDiffractometer(HardwareObject):
             n_points: centring points (> 3 gives a fit residual).
             tolerance: correction to stop repeating [mm].
             max_rounds: centrings at the last zoom level.
+            image_cb: called as image_cb(zoom, round, image, omega, point)
+                for each analysed image.
 
         Returns:
             role -> centred position.
@@ -612,6 +632,8 @@ class AbstractDiffractometer(HardwareObject):
             rounds = max_rounds if i == len(levels) - 1 else 1
             for n in range(rounds):
                 before = self.get_value_motors(list(KAPPA_TRANSLATIONS))
+                if image_cb and "loop_finder" in kwargs:
+                    kwargs["image_cb"] = partial(image_cb, level, n + 1)
                 positions = centring.centre_sample(**kwargs)
                 correction = np.linalg.norm(
                     kgeo.motors_to_t(positions, directions)
