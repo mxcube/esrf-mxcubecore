@@ -29,6 +29,7 @@ Example optical_centring.yml::
       loop_finder_parameters:    # passed to the loop finder
         dark_ratio: 0.8
       num_centring_rounds: 1
+      settle_time: 0.2           # wait before a snapshot after omega moves [s]
 """
 
 import logging
@@ -62,6 +63,8 @@ class OpticalCentring(AbstractOpticalCentring):
     search_tries = 5
     recover_step = 5
     recover_tries = 17
+    # wait after omega stops, before a snapshot [s] (camera exposure)
+    settle_time = 0.2
 
     def __init__(self, name):
         super().__init__(name)
@@ -69,6 +72,7 @@ class OpticalCentring(AbstractOpticalCentring):
 
     def init(self):
         super().init()
+        self.settle_time = float(self.get_property("settle_time", self.settle_time))
         parameters = self.get_property("loop_finder_parameters") or {}
         if isinstance(parameters, str):
             parameters = literal_eval(parameters)
@@ -110,6 +114,7 @@ class OpticalCentring(AbstractOpticalCentring):
                 msg_cb(msg)
 
         def locate():
+            self._settle(omega)
             point = self.find_loop(sample_view, geometry.chi_angle)
             if point is not None:
                 notify("Loop found at (%d, %d)" % point)
@@ -120,7 +125,7 @@ class OpticalCentring(AbstractOpticalCentring):
         for _ in range(self.search_tries):
             if locate() is not None:
                 break
-            omega.set_value_relative(self.search_step)
+            omega.set_value_relative(self.search_step, timeout=30)
         else:
             notify("No loop detected, aborting")
             msg = "No loop detected"
@@ -134,7 +139,7 @@ class OpticalCentring(AbstractOpticalCentring):
                 for _ in range(n_points):
                     point, steps = locate(), 0
                     while point is None and steps < self.recover_tries:
-                        omega.set_value_relative(self.recover_step)
+                        omega.set_value_relative(self.recover_step, timeout=10)
                         steps += 1
                         point = locate()
                     if point is None:
@@ -142,10 +147,28 @@ class OpticalCentring(AbstractOpticalCentring):
                         raise RuntimeError(msg)
                     self.user_click(*point, wait=True)
                     if steps:
-                        omega.set_value_relative(-steps * self.recover_step)
+                        omega.set_value_relative(-steps * self.recover_step, timeout=30)
             except BaseException:
                 centring.kill()
                 raise
             centred_pos = centring.get()
             self.end(centred_pos)
         return centred_pos
+
+    def _settle(self, omega, timeout=10):
+        """Wait until omega is ready and its readback stable, then
+        settle_time (a frame exposed after the move).
+
+        Args:
+            omega: omega CentringMotor.
+            timeout: maximum wait for omega [s].
+        """
+        with gevent.Timeout(timeout, False):
+            last = omega.get_value()
+            while True:
+                gevent.sleep(0.05)
+                value = omega.get_value()
+                if omega.is_ready() and abs(value - last) < 1e-4:
+                    break
+                last = value
+        gevent.sleep(self.settle_time)
