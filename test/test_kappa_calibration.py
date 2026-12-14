@@ -252,3 +252,33 @@ def test_action(monkeypatch):
     assert calls["save"] is False
     assert published == [{"x": 1, "y": 0.0}]
     assert "1.2 um" in result
+
+
+def test_same_angle_is_plain_move(diffr, monkeypatch):
+    calls = []
+    monkeypatch.setattr(diffr, "set_value_motors", lambda *a, **k: calls.append(a))
+    diffr.kappa.set_value(diffr.kappa.get_value(), timeout=None)
+    assert calls == []
+
+
+def test_md_waits_for_move_start(monkeypatch):
+    """The MD can report Ready just after startSimultaneousMoveMotors."""
+    from mxcubecore.HardwareObjects.MicroDiffractometer import (  # noqa: PLC0415
+        MicroDiffractometer,
+    )
+
+    states = iter(["Ready", "Ready", "Busy", "Busy", "Ready"])
+    seen = []
+
+    def ready(self):
+        seen.append(next(states, "Ready"))
+        return seen[-1] == "Ready"
+
+    monkeypatch.setattr(MicroDiffractometer, "_ready", property(ready))
+    md = MicroDiffractometer("md")
+    md.motors_hwobj_dict = {"kappa": SimpleNamespace(actuator_name="Kappa")}
+    md._exporter = SimpleNamespace(execute=lambda *a: None)
+    monkeypatch.setattr(md, "update_state", lambda *a: None)
+    md.set_value_motors({"kappa": 10.0})
+    assert seen[-1] == "Ready"
+    assert "Busy" in seen
