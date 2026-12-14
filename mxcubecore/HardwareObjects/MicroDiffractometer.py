@@ -199,8 +199,21 @@ class MicroDiffractometer(AbstractDiffractometer):
                 if pos is not None:
                     cmd += f"{name}={pos:0.3f};"
             self._exporter.execute("startSimultaneousMoveMotors", (cmd,))
+            if timeout != 0:
+                self._wait_busy()
             self.wait_status_ready(timeout)
             self.update_state()
+
+    def _wait_busy(self, timeout: float = 1.0):
+        """Wait for the MD to leave Ready after a move start (it can still
+        report Ready just after). Returns after timeout if it never does.
+
+        Args:
+            timeout: maximum wait [s].
+        """
+        with Timeout(timeout, False):
+            while self._ready:
+                sleep(0.05)
 
     def get_value_motors(self, motors_list: [list | None] = None) -> dict[str, float]:
         """Get the positions of diffractometer motors. If the motors_list

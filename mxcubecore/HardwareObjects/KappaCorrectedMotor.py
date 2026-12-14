@@ -36,7 +36,10 @@ class KappaCorrectedMotor:
         """
         diffr = HWR.beamline.diffractometer if HWR.beamline else None
         role = diffr.motor_role(self) if diffr is not None else None
-        if role and diffr.kappa_correction_active(role):
+        current = self.get_value()
+        # no correction (plain move) when staying at the same angle
+        moving = current is None or abs(value - current) >= 1e-3
+        if role and moving and diffr.kappa_correction_active(role):
             diffr.set_value_motors({role: value}, timeout=timeout)
         else:
             super().set_value(value, timeout=timeout)
