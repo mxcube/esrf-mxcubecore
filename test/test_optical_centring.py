@@ -114,6 +114,7 @@ def assert_centred(centred_pos, motors):
 def centring():
     ho = OpticalCentring("optical_centring")
     ho.init()
+    ho.settle_time = 0
     return ho
 
 
@@ -275,6 +276,22 @@ def test_new_start_kills_running_centring(centring, geometry):
     centring.start_manual(geometry)
     gevent.sleep(0)
     assert first.ready()
+
+
+def test_rotation_fit_residual():
+    from mxcubecore.utils.centring_geometry import (  # noqa: PLC0415
+        rotation_fit_residual,
+    )
+
+    omegas = np.radians([0, 60, 120, 180])
+    x = [AXIS_HOR] * 4
+    y = [RADIUS * math.sin(w + PHASE) + AXIS_VER for w in omegas]
+    fit = fit_rotation_axis(x, y, omegas)
+    assert rotation_fit_residual(x, y, omegas, fit) == pytest.approx(0, abs=1e-9)
+    # A frame taken before omega reached 60 deg
+    y[1] = RADIUS * math.sin(np.radians(45) + PHASE) + AXIS_VER
+    fit = fit_rotation_axis(x, y, omegas)
+    assert rotation_fit_residual(x, y, omegas, fit) > 0.005
 
 
 def test_centre_sample_loop_finder(monkeypatch):

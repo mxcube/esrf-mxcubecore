@@ -132,6 +132,24 @@ def fit_rotation_axis(x_mm, y_mm, omegas, chi_angle=0):
     return float(dx), float(dy), float(axis_x), float(axis_y)
 
 
+def rotation_fit_residual(x_mm, y_mm, omegas, fit, chi_angle=0):
+    """Args:
+        x_mm, y_mm, omegas, chi_angle: as for fit_rotation_axis.
+        fit: result of fit_rotation_axis.
+
+    Returns:
+        RMS distance of the points from the fitted motion [mm].
+    """
+    dx, dy, axis_x, axis_y = fit
+    rot = _chi_rotation(chi_angle)
+    u, v = rot @ np.array([x_mm, y_mm], dtype=float)
+    _, offset = rot @ np.array([axis_x, axis_y])
+    omegas = np.asarray(omegas, dtype=float)
+    model = dx * np.sin(omegas) + dy * np.cos(omegas) + offset
+    du = u - u.mean()
+    return float(np.sqrt(np.mean((v - model) ** 2 + du**2)))
+
+
 def centred_positions(geometry, start_positions, dx, dy, axis_x, axis_y):
     """Motor positions that put a fitted point on the beam.
 
