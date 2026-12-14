@@ -359,3 +359,10 @@ def test_centre_pin_repeats_until_converged(diffr, monkeypatch):
     diffr._centre_pin([1, 7])
     # zoom 1 once; zoom 7 until below 2 um
     assert len(calls) == 3
+
+
+def test_zoom_levels_field():
+    params = KappaCalibrationParams(zoom_levels=" 1, 5,7 ")
+    assert params.zoom_list() == [1, 5, 7]
+    with pytest.raises(ValueError, match="pattern"):
+        KappaCalibrationParams(zoom_levels="1; 7")
