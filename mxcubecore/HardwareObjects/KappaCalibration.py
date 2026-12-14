@@ -3,7 +3,7 @@
 Centres the ball (optical centring, ball tip finder) at each zoom level on
 a kappa x phi grid and fits the axes, see
 AbstractDiffractometer.calibrate_kappa. Plots (receiver kappa_calibration):
-centred positions, pre-positioning error, fit residuals.
+centred positions, correction error, fit residuals.
 
 Example beamline_actions.yaml entry:
     commands:
@@ -66,7 +66,7 @@ class _Plots:
 
     SOURCES = {
         "positions": ("Centred pin positions", ["sampx (mm)", "sampy (mm)", "kappa"]),
-        "prediction": ("Pre-positioning error", ["step", "error (um)", "kappa"]),
+        "prediction": ("Current correction error", ["step", "error (um)", "kappa"]),
         "residuals": ("Fit residuals", ["step", "residual (um)", "kappa"]),
     }
 
@@ -128,7 +128,7 @@ class KappaCalibration(AnnotatedCommand):
             if predicted is not None:
                 error = np.linalg.norm(t - predicted) * 1000
                 plots.pub("prediction", i + 1, error, kappa)
-                msg += f", pre-positioning error {error:.1f} um"
+                msg += f", correction error {error:.1f} um"
             user_log.info(msg)
 
         def show_residuals(geometry):
