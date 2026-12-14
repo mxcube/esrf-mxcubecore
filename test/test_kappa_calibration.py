@@ -237,13 +237,13 @@ def test_action(monkeypatch):
             d_phi=TRUE.d_phi,
         )
 
-    published, registered = {}, []
+    published, registered, logged = {}, [], []
     dp = SimpleNamespace(
         register=lambda _id, *a, **k: registered.append((_id, k["receiver"])),
         start=lambda _id: None,
         stop=lambda _id: None,
         pub=lambda _id, data: published.setdefault(_id, []).append(data),
-        log_message=lambda *a: None,
+        log_message=lambda _id, msg, level: logged.append((_id, msg)),
     )
     monkeypatch.setattr(
         HWR,
@@ -266,6 +266,13 @@ def test_action(monkeypatch):
         pytest.approx({"x": 2, "y": 1.0, "z": 0.0})
     ]
     assert len(published["kappa_calibration_residuals"]) == 18
+    # a colour line per plot, the result; no step messages
+    assert sorted(logged)[:3] == sorted(
+        (f"kappa_calibration_{k}", "Colour: kappa 0 to 240 deg")
+        for k in ("positions", "prediction", "residuals")
+    )
+    assert len(logged) == 4
+    assert logged[-1][1] == result
     assert "1.2 um" in result
     assert "24." in result
 
