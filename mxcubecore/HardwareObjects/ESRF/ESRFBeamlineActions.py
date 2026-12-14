@@ -85,9 +85,12 @@ class ESRFBeamlineActions(BeamlineActions):
                     # self.log.exception("")
                     pass
 
+        # annotated and other configured commands
+        super().init()
+
     def get_commands(self):
         """Get which objects to be used in the GUI
         Returns:
             (list): List of object
         """
-        return self.ctrl_list + self.hwobj_list
+        return self.ctrl_list + self.hwobj_list + self._command_list
