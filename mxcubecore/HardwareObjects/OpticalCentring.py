@@ -81,6 +81,26 @@ class OpticalCentring(AbstractOpticalCentring):
         image = sample_view.get_snapshot(overlay=False, return_as_array=True)
         return self.loop_finder.find(image, chi_angle)
 
+    def centre_sample(self, n_points=3, loop_finder=None):
+        """See AbstractOpticalCentring.centre_sample.
+
+        Args:
+            n_points: centring points.
+            loop_finder: finder name (e.g. bbox) to use instead of the
+                configured one.
+
+        Returns:
+            role -> centred position.
+        """
+        if loop_finder is None:
+            return super().centre_sample(n_points)
+        configured = self.loop_finder
+        self.loop_finder = create_loop_finder(loop_finder)
+        try:
+            return super().centre_sample(n_points)
+        finally:
+            self.loop_finder = configured
+
     def auto_centre(self, geometry, sample_view, n_points, msg_cb, new_point_cb):
         omega = geometry.omega
 
