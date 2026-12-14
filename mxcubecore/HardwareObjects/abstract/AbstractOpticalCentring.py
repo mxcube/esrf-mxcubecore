@@ -41,6 +41,7 @@ from mxcubecore.utils.centring_geometry import (
     centred_positions,
     fit_rotation_axis,
     move_motors,
+    rotation_fit_residual,
 )
 
 __all__ = ["AbstractOpticalCentring", "CentringGeometry", "CentringMotor"]
@@ -182,6 +183,9 @@ class AbstractOpticalCentring(HardwareObject):
 
         log.debug("Centring points X=%s, Y=%s", x_mm, y_mm)
         fit = fit_rotation_axis(x_mm, y_mm, omegas, g.chi_angle)
+        if n_points > 3:
+            rms = rotation_fit_residual(x_mm, y_mm, omegas, fit, g.chi_angle)
+            log.info("Centring fit residual %.1f px", rms * g.pixels_per_mm_x)
         return centred_positions(g, self._saved_positions, *fit)
 
     def _prepare(self, geometry):
