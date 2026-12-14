@@ -274,3 +274,23 @@ def test_new_start_kills_running_centring(centring, geometry):
     centring.start_manual(geometry)
     gevent.sleep(0)
     assert first.ready()
+
+
+def test_centre_sample_loop_finder(monkeypatch):
+    ho = OpticalCentring("optical_centring")
+    ho.init()
+    configured = ho.loop_finder
+    seen = []
+
+    def centre_sample(self, n_points=3):
+        seen.append(type(ho.loop_finder).__name__)
+        return {"sampx": 1.0}
+
+    monkeypatch.setattr(
+        "mxcubecore.HardwareObjects.abstract.AbstractOpticalCentring."
+        "AbstractOpticalCentring.centre_sample",
+        centre_sample,
+    )
+    assert ho.centre_sample(loop_finder="bbox") == {"sampx": 1.0}
+    assert seen == ["BBoxLoopFinder"]
+    assert ho.loop_finder is configured

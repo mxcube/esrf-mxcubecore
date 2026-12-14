@@ -33,6 +33,7 @@ import logging
 import gevent
 import gevent.event
 
+from mxcubecore import HardwareRepository as HWR
 from mxcubecore.BaseHardwareObjects import HardwareObject
 from mxcubecore.utils.centring_geometry import (
     CentringGeometry,
@@ -96,6 +97,33 @@ class AbstractOpticalCentring(HardwareObject):
         plate_vertical()
         self._task = gevent.spawn(self._plate_1_click, geometry, omega_min, omega_max)
         return self._task
+
+    def centre_sample(self, n_points=3):
+        """Automatic centring with the beamline sample view, without its
+        accept step; ends at the centred position.
+
+        Args:
+            n_points: centring points.
+
+        Returns:
+            role -> centred position (sample view centring motors).
+        """
+        sample_view = HWR.beamline.sample_view
+        diffr = HWR.beamline.diffractometer
+        geometry = CentringGeometry.from_motors(
+            sample_view.centring_motors,
+            *diffr.get_pixels_per_mm(),
+            *HWR.beamline.beam.get_beam_position_on_screen(),
+            sample_view.chi_angle,
+        )
+        task = self.start_auto(geometry, sample_view, n_points)
+        try:
+            positions = task.get()
+        except BaseException:
+            task.kill()
+            raise
+        roles = {m.motor: r for r, m in sample_view.centring_motors.items()}
+        return {roles[m]: v for m, v in positions.items() if m in roles}
 
     @abc.abstractmethod
     def auto_centre(self, geometry, sample_view, n_points, msg_cb, new_point_cb):
