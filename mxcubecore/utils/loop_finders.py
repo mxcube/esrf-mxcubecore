@@ -206,9 +206,109 @@ class BBoxLoopFinder(LoopFinder):
         return np.clip(fitted * self.dark_ratio, 0, 255).astype(np.uint8)
 
 
+class BallTipFinder(BBoxLoopFinder):
+    """Centre of the ball at the tip of a calibration pin.
+
+    Steps: dark silhouette (as BBoxLoopFinder); the pin is the largest blob
+    touching the image border; the tip is its pixel farthest from the
+    border contact; the ball centre is the farthest point from the tip
+    whose distance to the edge equals its distance to the tip (inscribed
+    circle through the tip); a circle fit on the contour around it refines
+    the centre. Independent of zoom and pin direction.
+    """
+
+    def __init__(self, scale=1, dark_ratio=0.8, poly_degree=4, tolerance=1.5):
+        """Args:
+        scale: binning factor.
+        dark_ratio: object threshold, fraction of the background.
+        poly_degree: background polynomial degree.
+        tolerance: inscribed circle tolerance [binned pixels].
+        """
+        super().__init__(scale=scale, dark_ratio=dark_ratio, poly_degree=poly_degree)
+        self.tolerance = float(tolerance)
+
+    def find_in_image(self, image):
+        ball = self.find_ball(image)
+        return None if ball is None else ball[0]
+
+    def find_ball(self, image):
+        """Args:
+            image: RGB image, pin from any side.
+
+        Returns:
+            ((x, y), radius) in pixels, or None.
+        """
+        import cv2  # noqa: PLC0415
+
+        s = self.scale
+        gray = cv2.cvtColor(np.ascontiguousarray(image), cv2.COLOR_RGB2GRAY)
+        if s > 1:
+            h, w = gray.shape
+            gray = cv2.resize(gray, (w // s, h // s), interpolation=cv2.INTER_AREA)
+        dark = cv2.compare(gray, self._threshold_image(gray), cv2.CMP_LT)
+        kernel = np.ones((3, 3), np.uint8)
+        dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, kernel)
+        dark = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, kernel)
+
+        mask, contact = self._pin_blob(dark)
+        if mask is None:
+            return None
+        ys, xs = np.nonzero(mask)
+        k = np.argmax(np.hypot(xs - contact[0], ys - contact[1]))
+        tip = np.array([xs[k], ys[k]], float)
+        h, w = mask.shape
+        if not (0 < tip[0] < w - 1 and 0 < tip[1] < h - 1):
+            return None  # tip outside the image
+
+        dist = cv2.distanceTransform(mask, cv2.DIST_L2, 5)[ys, xs]
+        to_tip = np.hypot(xs - tip[0], ys - tip[1])
+        j = np.argmax(np.where(dist >= to_tip - self.tolerance, to_tip, -1))
+        centre = np.array([xs[j], ys[j]], float)
+        radius = float(dist[j])
+        if radius < 1.5:
+            return None
+        centre, radius = self._fit_circle(mask, centre, radius, tip)
+        return (float(centre[0] * s), float(centre[1] * s)), radius * s
+
+    @staticmethod
+    def _pin_blob(dark):
+        """Largest blob touching the border, and its contact centre."""
+        import cv2  # noqa: PLC0415
+
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(dark, connectivity=8)
+        edge = np.zeros(dark.shape, bool)
+        edge[0, :] = edge[-1, :] = edge[:, 0] = edge[:, -1] = True
+        touching = set(np.unique(labels[edge])) - {0}
+        if not touching:
+            return None, None
+        i = max(touching, key=lambda i: stats[i, cv2.CC_STAT_AREA])
+        mask = (labels == i).astype(np.uint8)
+        cy, cx = np.nonzero(mask.astype(bool) & edge)
+        return mask, (cx.mean(), cy.mean())
+
+    @staticmethod
+    def _fit_circle(mask, centre, radius, tip):
+        """Least squares circle on the contour around the tip side of the
+        ball; the start values if too few points."""
+        import cv2  # noqa: PLC0415
+
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        pts = np.vstack([c.reshape(-1, 2) for c in contours]).astype(float)
+        v = pts - centre
+        axis = tip - centre
+        axis /= max(np.linalg.norm(axis), 1e-9)
+        p = pts[(np.hypot(*v.T) < 1.4 * radius + 2) & (v @ axis > -0.3 * radius)]
+        if len(p) < 8:
+            return centre, radius
+        a = np.c_[2 * p, np.ones(len(p))]
+        cx, cy, c = np.linalg.lstsq(a, (p**2).sum(1), rcond=None)[0]
+        return np.array([cx, cy]), float(np.sqrt(c + cx**2 + cy**2))
+
+
 LOOP_FINDERS = {
     "lucid": LucidLoopFinder,
     "bbox": BBoxLoopFinder,
+    "ball": BallTipFinder,
 }
 
 
