@@ -202,7 +202,42 @@ class MicroDiffractometer(AbstractDiffractometer):
             if timeout != 0:
                 self._wait_busy()
             self.wait_status_ready(timeout)
+            if timeout != 0:
+                self._wait_positions(motors_positions_dict)
             self.update_state()
+
+    def _wait_positions(self, positions: dict, timeout: float = 30):
+        """Wait for the motors to reach their targets (the MD state can be
+        Ready while the mini-kappa still moves). Logs if they do not.
+
+        Args:
+            positions: role -> target.
+            timeout: maximum wait [s].
+        """
+
+        def distance(role, target):
+            diff = self.motors_hwobj_dict[role].get_value() - target
+            if role in ("omega", "kappa_phi"):
+                diff = (diff + 180) % 360 - 180
+            return abs(diff)
+
+        def off():
+            # 3 decimals sent to the MD, plus the motor tolerance
+            return {
+                role: target
+                for role, target in positions.items()
+                if target is not None
+                and distance(role, target)
+                > 1e-3
+                + (getattr(self.motors_hwobj_dict[role], "_tolerance", 0) or 1e-3)
+            }
+
+        with Timeout(timeout, False):
+            while off():
+                sleep(0.1)
+        missed = off()
+        if missed:
+            self.log.warning("Motors not at target after move: %s", missed)
 
     def _wait_busy(self, timeout: float = 1.0):
         """Wait for the MD to leave Ready after a move start (it can still
