@@ -200,6 +200,9 @@ class MicroDiffractometer(AbstractDiffractometer):
         if not simultaneous:
             super().set_value_motors(motors_positions_dict, simultaneous, timeout)
         else:
+            motors_positions_dict = self.kappa_corrected_positions(
+                motors_positions_dict
+            )
             # prepare the command
             cmd = ""
             for role, pos in motors_positions_dict.items():
