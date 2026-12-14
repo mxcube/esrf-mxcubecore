@@ -1,5 +1,6 @@
 """Tests for the kappa correction and calibration."""
 
+import json
 from types import SimpleNamespace
 
 import numpy as np
@@ -225,7 +226,7 @@ def test_load_calibration_file(diffr, tmp_path, monkeypatch):
 def test_action(monkeypatch):
     calls = {}
 
-    def calibrate(angles, save, step_cb, zoom_levels):
+    def calibrate(angles, save, step_cb, zoom_levels, image_cb=None):
         calls["angles"], calls["save"] = angles, save
         calls["zoom_levels"] = zoom_levels
         step_cb(0, 0.0, 0.0, np.array([0.5, 0.1, 0.2]), None)
@@ -335,6 +336,9 @@ def fake_pin_centring(diffr, corrections):
     calls = []
 
     def centre_sample(**kwargs):
+        image_cb = kwargs.pop("image_cb", None)
+        if image_cb:
+            image_cb(np.zeros((4, 4, 3), np.uint8), 90.0, (1.0, 2.0))
         calls.append(kwargs)
         pos = diffr.get_value_motors(list(TRANSLATIONS))
         pos["sampx"] += corrections[len(calls) - 1]
@@ -373,3 +377,54 @@ def test_zoom_levels_field():
     assert params.zoom_list() == [1, 5, 7]
     with pytest.raises(ValueError, match="pattern"):
         KappaCalibrationParams(zoom_levels="1; 7")
+
+
+def test_centre_pin_image_cb(diffr, monkeypatch):
+    centring, _ = fake_pin_centring(diffr, [0.05, 0.0])
+    monkeypatch.setattr(
+        "mxcubecore.HardwareObjects.sample_centring.get_optical_centring",
+        lambda: centring,
+    )
+    monkeypatch.setattr(diffr, "_set_zoom", lambda level: None)
+    seen = []
+    diffr._centre_pin([1, 7], image_cb=lambda *a: seen.append(a[:2] + a[3:]))
+    # zoom, round, omega, point
+    assert seen == [(1, 1, 90.0, (1.0, 2.0)), (7, 1, 90.0, (1.0, 2.0))]
+
+
+def test_calibration_writer(tmp_path):
+    from mxcubecore.queue_entry.kappa_calibration import (  # noqa: PLC0415
+        CalibrationWriter,
+    )
+
+    writer = CalibrationWriter(tmp_path / "run")
+    image = np.zeros((8, 10, 3), np.uint8)
+    writer.image(30.0, 60.0, 7, 2, image, 450.2, (5.0, 6.0))
+    writer.image(30.0, 60.0, 7, 2, image, 90.0, None)
+    folder = tmp_path / "run" / "kappa_30_kappaPhi_60_zoom_7_2"
+    assert sorted(p.name for p in folder.iterdir()) == [
+        "snapshot_090.png",
+        "snapshot_090_1.png",
+    ]
+    detections = (tmp_path / "run" / "detections.txt").read_text().splitlines()
+    assert detections[1].endswith("450.200 5.0 6.0")
+    assert detections[2].endswith("nan nan")
+    samples = [(k, p, centred_t(k, p)) for k, p in GRID[:8]]
+    for i, (kappa, phi, t) in enumerate(samples):
+        writer.step(i, kappa, phi, t, None if i == 0 else 1.5)
+    writer.finish(kgeo.fit_calibration(samples), "done")
+    results = (tmp_path / "run" / "results.txt").read_text().splitlines()
+    assert len(results) == 10 and results[-1] == "# done"
+    assert results[1].endswith(" nan") and results[2].endswith(" 1.5")
+    saved = json.loads((tmp_path / "run" / "kappa_calibration.json").read_text())
+    assert len(saved["samples"]) == 8
+
+
+def test_kappa_calibration_task_discovered():
+    from mxcubecore.queue_entry import import_helper  # noqa: PLC0415
+
+    modules = import_helper.ImportHelper.import_queue_entry_modules(__name__)
+    entry = modules["KappaCalibrationQueueEntry"]
+    params = entry.DATA_MODEL.model_fields["user_collection_parameters"].annotation
+    assert params().zoom_list() == [1, 7]
+    assert params().save_images is True

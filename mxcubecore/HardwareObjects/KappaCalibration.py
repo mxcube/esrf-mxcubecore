@@ -61,8 +61,14 @@ def calibration_angles(kappa_max, kappa_steps, phi_steps):
     return [(float(k), float(p)) for k in kappas for p in phis]
 
 
-class _Plots:
-    """Data publisher charts of the action (no-op without a publisher)."""
+class CalibrationPlots:
+    """Data publisher charts of a calibration (no-op without a publisher).
+
+    Args:
+        prefix: source id prefix.
+        target: register() keyword: receiver=... (action dialog) or
+            collection=... (queue task).
+    """
 
     SOURCES = {
         "positions": ("Centred pin positions", ["sampx (mm)", "sampy (mm)", "kappa"]),
@@ -70,23 +76,24 @@ class _Plots:
         "residuals": ("Fit residuals", ["step", "residual (um)", "kappa"]),
     }
 
-    def __init__(self):
+    def __init__(self, prefix=RECEIVER, **target):
+        self.prefix = prefix
         self.dp = getattr(HWR.beamline, "data_publisher", None)
         if self.dp is None:
             return
+        target = target or {"receiver": RECEIVER}
         for key, (name, labels) in self.SOURCES.items():
             self.dp.register(
                 self.id(key),
                 name,
-                receiver=RECEIVER,
                 axis_labels=labels,
                 plot_type=PlotType.SCATTER,
+                **target,
             )
             self.dp.start(self.id(key))
 
-    @staticmethod
-    def id(key):
-        return f"{RECEIVER}_{key}"
+    def id(self, key):
+        return f"{self.prefix}_{key}"
 
     def pub(self, key, x, y, z):
         if self.dp is not None:
@@ -102,6 +109,81 @@ class _Plots:
                 self.dp.stop(self.id(key))
 
 
+def run_calibration(data, plots, step_hook=None, image_cb=None):
+    """Calibrate with progress messages and plots.
+
+    Args:
+        data: KappaCalibrationParams.
+        plots: CalibrationPlots.
+        step_hook: called as step_hook(index, kappa, phi, t, error) after
+            each step; error [um] or None.
+        image_cb: see AbstractDiffractometer.calibrate_kappa.
+
+    Returns:
+        (result summary, KappaGeometry).
+
+    Raises:
+        CalibrationRejected: residual too large (geometry attached).
+    """
+    angles = calibration_angles(data.kappa_max, data.kappa_steps, data.phi_steps)
+    kappas = sorted({k for k, _ in angles})
+    for key in CalibrationPlots.SOURCES:
+        plots.log(key, f"Colour: kappa {kappas[0]:.0f} to {kappas[-1]:.0f} deg")
+
+    def step(i, kappa, phi, t, predicted):
+        msg = (
+            f"Kappa calibration {i + 1}/{len(angles)}: kappa {kappa:.0f}, "
+            f"phi {phi:.0f}, sampx {t[1]:.4f}, sampy {t[2]:.4f}, "
+            f"phiy {t[0]:.4f} mm"
+        )
+        plots.pub("positions", t[1], t[2], kappa)
+        error = None
+        if predicted is not None:
+            error = float(np.linalg.norm(t - predicted) * 1000)
+            plots.pub("prediction", i + 1, error, kappa)
+            msg += f", correction error {error:.1f} um"
+        user_log.info(msg)
+        if callable(step_hook):
+            step_hook(i, kappa, phi, t, error)
+
+    def show_residuals(geometry):
+        for i, ((kappa, _), res) in enumerate(
+            zip(sorted(angles), geometry.residuals, strict=True)
+        ):
+            plots.pub("residuals", i + 1, res * 1000, kappa)
+
+    try:
+        geometry = HWR.beamline.diffractometer.calibrate_kappa(
+            angles,
+            save=data.save,
+            step_cb=step,
+            zoom_levels=data.zoom_list(),
+            image_cb=image_cb,
+        )
+    except CalibrationRejected as ex:
+        show_residuals(ex.geometry)
+        user_log.error("Kappa calibration failed: %s", ex)
+        plots.log("residuals", str(ex), "ERROR")
+        raise
+    except Exception as ex:
+        user_log.error("Kappa calibration failed: %s", ex)
+        plots.log("positions", str(ex), "ERROR")
+        raise
+    finally:
+        plots.stop()
+
+    show_residuals(geometry)
+    worst = float(np.max(geometry.residuals)) * 1000
+    result = (
+        f"Kappa calibration done, residual {geometry.rms * 1000:.1f} um "
+        f"(worst {worst:.1f} um), kappa-phi angle "
+        f"{np.degrees(np.arccos(abs(geometry.d_kappa @ geometry.d_phi))):.2f} deg"
+    )
+    user_log.info(result)
+    plots.log("residuals", result)
+    return result, geometry
+
+
 class KappaCalibration(AnnotatedCommand):
     def kappa_calibration(self, data: KappaCalibrationParams) -> str:
         """Run the calibration.
@@ -112,54 +194,5 @@ class KappaCalibration(AnnotatedCommand):
         Returns:
             Result summary.
         """
-        angles = calibration_angles(data.kappa_max, data.kappa_steps, data.phi_steps)
-        plots = _Plots()
-        kappas = sorted({k for k, _ in angles})
-        for key in _Plots.SOURCES:
-            plots.log(key, f"Colour: kappa {kappas[0]:.0f} to {kappas[-1]:.0f} deg")
-
-        def step(i, kappa, phi, t, predicted):
-            msg = (
-                f"Kappa calibration {i + 1}/{len(angles)}: kappa {kappa:.0f}, "
-                f"phi {phi:.0f}, sampx {t[1]:.4f}, sampy {t[2]:.4f}, "
-                f"phiy {t[0]:.4f} mm"
-            )
-            plots.pub("positions", t[1], t[2], kappa)
-            if predicted is not None:
-                error = np.linalg.norm(t - predicted) * 1000
-                plots.pub("prediction", i + 1, error, kappa)
-                msg += f", correction error {error:.1f} um"
-            user_log.info(msg)
-
-        def show_residuals(geometry):
-            for i, ((kappa, _), res) in enumerate(
-                zip(sorted(angles), geometry.residuals, strict=True)
-            ):
-                plots.pub("residuals", i + 1, res * 1000, kappa)
-
-        try:
-            geometry = HWR.beamline.diffractometer.calibrate_kappa(
-                angles, save=data.save, step_cb=step, zoom_levels=data.zoom_list()
-            )
-        except CalibrationRejected as ex:
-            show_residuals(ex.geometry)
-            user_log.error("Kappa calibration failed: %s", ex)
-            plots.log("residuals", str(ex), "ERROR")
-            raise
-        except Exception as ex:
-            user_log.error("Kappa calibration failed: %s", ex)
-            plots.log("positions", str(ex), "ERROR")
-            raise
-        finally:
-            plots.stop()
-
-        show_residuals(geometry)
-        worst = float(np.max(geometry.residuals)) * 1000
-        result = (
-            f"Kappa calibration done, residual {geometry.rms * 1000:.1f} um "
-            f"(worst {worst:.1f} um), kappa-phi angle "
-            f"{np.degrees(np.arccos(abs(geometry.d_kappa @ geometry.d_phi))):.2f} deg"
-        )
-        user_log.info(result)
-        plots.log("residuals", result)
+        result, _ = run_calibration(data, CalibrationPlots())
         return result
