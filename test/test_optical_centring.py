@@ -175,6 +175,17 @@ def test_auto_centring(centring, geometry, motors):
     assert len(points) == 4  # initial search + 3 points
 
 
+def test_auto_centring_image_cb(centring, geometry):
+    omega = geometry.omega.motor
+    centring.loop_finder = ModelFinder(omega)
+    seen = []
+    centring.image_cb = lambda image, om, point: seen.append((image.shape, point))
+    centring.start_auto(geometry, FakeSampleView()).get(timeout=5)
+    # initial search + 3 points, each with its image
+    assert len(seen) == 4
+    assert all(shape == (480, 640, 3) and p is not None for shape, p in seen)
+
+
 def test_auto_centring_recovers_lost_loop(centring, geometry, motors):
     omega = geometry.omega.motor
     # Loop invisible around 90 deg: found again 10 deg further
