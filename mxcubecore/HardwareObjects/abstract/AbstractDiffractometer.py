@@ -79,6 +79,8 @@ from pydantic import BaseModel, Field, ValidationError
 
 from mxcubecore.BaseHardwareObjects import HardwareObject, HardwareObjectState
 from mxcubecore import HardwareRepository as HWR
+from mxcubecore.utils import kappa_geometry as kgeo
+from mxcubecore.utils.kappa_geometry import MOTOR_ROLES as KAPPA_TRANSLATIONS
 
 
 __copyright__ = """ Copyright © by the MXCuBE collaboration """
@@ -220,6 +222,10 @@ class AbstractDiffractometer(HardwareObject):
         motors: list | dict = []
         nstate_equipment: list | dict = []
         chip_definition_file: str = ""
+        # kappa calibration (json, written by calibrate_kappa)
+        kappa_calibration_file: str = ""
+        # largest accepted calibration residual [mm]
+        kappa_calibration_max_rms: float = 0.005
 
     __metaclass__ = abc.ABCMeta
 
@@ -234,6 +240,8 @@ class AbstractDiffractometer(HardwareObject):
         self.timeout = 3  # default timeout 3 s
         self.chip_definition_file = ""
         self.head_orientation = ""
+        self.kappa_geometry = None
+        self.kappa_calibration_file = None
 
     def init(self):
         """Initialise username property.
@@ -268,6 +276,8 @@ class AbstractDiffractometer(HardwareObject):
         self.chip_definition_file = HWR.get_hardware_repository().find_in_repository(
             _fp
         )
+
+        self._load_kappa_calibration()
 
     def get_motors(self) -> dict:
         """Get the dictionary of all configured motors or the ones to use.
@@ -307,6 +317,8 @@ class AbstractDiffractometer(HardwareObject):
             KeyError: The name does not correspond to an existing motor
         """
 
+        motors_positions_dict = self.kappa_corrected_positions(motors_positions_dict)
+
         # use only the available motors
         mot_hwobj_dict = self.get_motors()
 
@@ -317,13 +329,16 @@ class AbstractDiffractometer(HardwareObject):
         self.update_state(HardwareObjectState.BUSY)
         for key, val in motors_positions_dict.items():
             try:
-                mot_hwobj_dict[key].set_value(val, timeout=tout)
+                motor = mot_hwobj_dict[key]
             except KeyError as err:
                 msg = f"Invalid motor name {key}"
                 raise RuntimeError(msg) from err
+            # kappa motors: the correction is already in the positions
+            move = getattr(motor, "set_value_uncorrected", motor.set_value)
+            move(val, timeout=tout)
 
         # wait for the end of move of all the motors, if needed
-        if simultaneous:
+        if simultaneous and timeout != 0:
             for key in motors_positions_dict:
                 mot_hwobj_dict[key].wait_ready(timeout)
         self.update_state()
@@ -399,6 +414,201 @@ class AbstractDiffractometer(HardwareObject):
                 msg = f"No value for {motor}"
                 self.log.warning(msg)
         return mot_state_dict
+
+    # -------- Kappa correction --------
+
+    def motor_role(self, motor) -> str | None:
+        """Args:
+            motor: motor hardware object.
+
+        Returns:
+            Its role, or None if not a diffractometer motor.
+        """
+        for role, hwobj in self.motors_hwobj_dict.items():
+            if hwobj is motor:
+                return role
+        return None
+
+    def kappa_correction_active(self, role: str) -> bool:
+        """Args:
+            role: kappa or kappa_phi.
+
+        Returns:
+            True if moves of this motor get the translation correction.
+        """
+        motor = self.motors_hwobj_dict.get(role)
+        return (
+            role in ("kappa", "kappa_phi")
+            and self.kappa_geometry is not None
+            and self.in_kappa_mode
+            and getattr(motor, "kappa_correction", False)
+        )
+
+    def kappa_corrected_positions(self, positions: dict) -> dict:
+        """Add the translations keeping a centred sample centred.
+
+        Applies only to kappa/kappa_phi moves without phiy, sampx or sampy
+        (positions with translations, such as saved centred positions, are
+        already consistent).
+
+        Args:
+            positions: role -> target.
+
+        Returns:
+            role -> target, with phiy/sampx/sampy if corrected.
+        """
+        roles = [r for r in ("kappa", "kappa_phi") if positions.get(r) is not None]
+        if (
+            not roles
+            or set(KAPPA_TRANSLATIONS) & positions.keys()
+            or not all(self.kappa_correction_active(r) for r in roles)
+        ):
+            return positions
+
+        current = self._kappa_positions()
+        kappa = positions.get("kappa", current["kappa"])
+        phi = positions.get("kappa_phi", current["kappa_phi"])
+        if (
+            abs(kappa - current["kappa"]) < 1e-3
+            and abs(phi - current["kappa_phi"]) < 1e-3
+        ):
+            return positions
+
+        directions = self._kappa_directions()
+        t2 = self.kappa_geometry.corrected_translation(
+            kgeo.motors_to_t(current, directions),
+            current["kappa"],
+            current["kappa_phi"],
+            kappa,
+            phi,
+        )
+        return {**positions, **kgeo.t_to_motors(t2, directions)}
+
+    def calibrate_kappa(self, angles, centre=None, save=True, step_cb=None):
+        """Calibrate the kappa and phi axes with a ball tipped pin.
+
+        Centres the pin at each (kappa, phi), fits the axes and, if the fit
+        residual is below kappa_calibration_max_rms, uses the result.
+        Moves back to the start positions at the end.
+
+        Args:
+            angles: (kappa, phi) list [deg]; done in increasing kappa.
+            centre: callable centring the pin at the current angles and
+                returning role -> centred position. Default: automatic
+                optical centring with the bbox finder.
+            save: write the result to kappa_calibration_file.
+            step_cb: called as step_cb(index, kappa, phi, t) after each
+                centring, t = (phiy, sampx, sampy) [mm].
+
+        Returns:
+            KappaGeometry (rms in mm).
+
+        Raises:
+            RuntimeError: not in kappa mode, or residual too large.
+        """
+        if not self.in_kappa_mode:
+            msg = "Kappa calibration needs a mini-kappa head"
+            raise RuntimeError(msg)
+        centre = centre or self._centre_pin
+        directions = self._kappa_directions()
+        start = self._kappa_positions()
+        samples = []
+        try:
+            for i, (kappa, phi) in enumerate(sorted(angles)):
+                self.set_value_motors(
+                    self._kappa_calibration_target(
+                        samples, start, kappa, phi, directions
+                    )
+                )
+                t = kgeo.motors_to_t(centre(), directions)
+                samples.append((kappa, phi, t))
+                self.log.info(
+                    "Kappa calibration %d: kappa %.1f, phi %.1f, t %s", i, kappa, phi, t
+                )
+                if callable(step_cb):
+                    step_cb(i, kappa, phi, t)
+            geometry = kgeo.fit_calibration(samples)
+        finally:
+            self.set_value_motors(start)
+
+        max_rms = self.get_property("kappa_calibration_max_rms", 0.005)
+        if geometry.rms > max_rms:
+            msg = (
+                f"Kappa calibration residual {geometry.rms * 1000:.1f} um above "
+                f"limit {max_rms * 1000:.1f} um, not used"
+            )
+            raise RuntimeError(msg)
+
+        self.kappa_geometry = geometry
+        if save and self.kappa_calibration_file:
+            kgeo.save_calibration(self.kappa_calibration_file, geometry, samples)
+            self.log.info("Kappa calibration saved to %s", self.kappa_calibration_file)
+        return geometry
+
+    def _kappa_calibration_target(self, samples, start, kappa, phi, directions):
+        """Motor targets for the next calibration step, with the translations
+        predicted from the steps done (or the current calibration)."""
+        target = {"kappa": kappa, "kappa_phi": phi}
+        if not samples:
+            return {**target, **{r: start[r] for r in KAPPA_TRANSLATIONS}}
+        geometry = self.kappa_geometry
+        try:
+            geometry = kgeo.fit_calibration(samples)
+        except ValueError:
+            pass
+        kappa1, phi1, t1 = samples[-1]
+        t2 = t1
+        if geometry is not None:
+            t2 = geometry.corrected_translation(t1, kappa1, phi1, kappa, phi)
+        return {**target, **kgeo.t_to_motors(t2, directions)}
+
+    def _centre_pin(self):
+        """Automatic optical centring with the bbox finder.
+
+        Returns:
+            role -> centred position.
+        """
+        from mxcubecore.HardwareObjects import sample_centring  # noqa: PLC0415
+
+        centring = sample_centring.get_optical_centring()
+        if hasattr(centring, "loop_finder"):
+            return centring.centre_sample(loop_finder="bbox")
+        return centring.centre_sample()
+
+    def _kappa_positions(self) -> dict:
+        positions = self.get_value_motors(["kappa", "kappa_phi", *KAPPA_TRANSLATIONS])
+        if positions.get("kappa") is None or positions.get("kappa_phi") is None:
+            msg = "No kappa / kappa_phi position"
+            raise RuntimeError(msg)
+        return positions
+
+    def _kappa_directions(self) -> dict:
+        """Returns:
+        role -> direction of the translations (from the sample view).
+        """
+        motors = getattr(HWR.beamline.sample_view, "centring_motors", {}) or {}
+        return {
+            r: motors[r].direction if r in motors else 1 for r in KAPPA_TRANSLATIONS
+        }
+
+    def _load_kappa_calibration(self):
+        _fp = self.get_property("kappa_calibration_file", "")
+        if not _fp:
+            return
+        # Relative paths: in the configuration directories (the first if new)
+        hwr = HWR.get_hardware_repository()
+        path = Path(_fp)
+        if not path.is_absolute():
+            found = hwr.find_in_repository(_fp)
+            path = Path(found or Path(hwr.server_address[0]) / _fp)
+        self.kappa_calibration_file = str(path)
+        if not path.exists():
+            self.log.info("No kappa calibration yet (%s)", path)
+            return
+        try:
+            self.kappa_geometry = kgeo.load_calibration(path)
+        except (OSError, ValueError, KeyError):
+            self.log.exception("Could not read kappa calibration %s", path)
 
     # -------- Head Type and Modes --------
 

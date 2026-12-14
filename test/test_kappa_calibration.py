@@ -1,0 +1,254 @@
+"""Tests for the kappa correction and calibration."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from mxcubecore import HardwareRepository as HWR
+from mxcubecore.HardwareObjects.KappaCalibration import (
+    KappaCalibration,
+    KappaCalibrationParams,
+    calibration_angles,
+)
+from mxcubecore.HardwareObjects.KappaCorrectedMotor import KappaCorrectedMotor
+from mxcubecore.utils import kappa_geometry as kgeo
+
+TILT = np.radians(24)
+TRUE = kgeo.KappaGeometry(
+    [np.cos(TILT), np.sin(TILT) * np.cos(1.2), np.sin(TILT) * np.sin(1.2)],
+    [0.0, 0.3, -0.2],
+    [1.0, 0.01, -0.015],
+    [0.0, 0.05, 0.02],
+)
+MOUNT = np.array([0.4, 0.05, -0.03])
+GRID = calibration_angles(90, 4, 4)
+TRANSLATIONS = ("phiy", "sampx", "sampy")
+
+
+def centred_t(kappa, phi, geometry=TRUE, mount=MOUNT):
+    return -geometry.g(kappa, phi, mount)
+
+
+def test_calibration_angles():
+    angles = calibration_angles(90, 4, 4)
+    assert len(angles) == 16
+    assert angles[0] == (0.0, 0.0)
+    assert angles[-1] == (90.0, 270.0)
+
+
+def test_fit_recovers_axes():
+    rng = np.random.default_rng(0)
+    samples = [(k, p, centred_t(k, p) + rng.normal(0, 1e-4, 3)) for k, p in GRID]
+    fit = kgeo.fit_calibration(samples)
+    assert fit.rms < 2e-4
+    assert abs(fit.d_kappa @ TRUE.d_kappa) == pytest.approx(1, abs=1e-5)
+    # Prediction for another crystal and angles
+    other = np.array([0.1, -0.2, 0.15])
+    t1 = centred_t(30, 45, mount=other)
+    t2 = fit.corrected_translation(t1, 30, 45, 75, 200)
+    assert t2 == pytest.approx(centred_t(75, 200, mount=other), abs=2e-3)
+
+
+def test_fit_needs_two_kappas():
+    samples = [(0, p, centred_t(0, p)) for p in (0, 90, 180, 270, 45)]
+    with pytest.raises(ValueError, match="kappa"):
+        kgeo.fit_calibration(samples)
+
+
+def test_corrected_translation_keeps_crystal():
+    t1 = centred_t(10, 20)
+    t2 = TRUE.corrected_translation(t1, 10, 20, 80, 300)
+    assert t2 + TRUE.g(80, 300, MOUNT) == pytest.approx(np.zeros(3), abs=1e-12)
+
+
+def test_save_load(tmp_path):
+    path = tmp_path / "kappa.json"
+    geo = kgeo.KappaGeometry(TRUE.d_kappa, TRUE.a_kappa, TRUE.d_phi, TRUE.a_phi, 1e-3)
+    kgeo.save_calibration(path, geo, [(0, 0, np.zeros(3))])
+    loaded = kgeo.load_calibration(path)
+    for key in ("d_kappa", "a_kappa", "d_phi", "a_phi"):
+        assert getattr(loaded, key) == pytest.approx(getattr(geo, key))
+    assert loaded.rms == pytest.approx(1e-3)
+
+
+@pytest.fixture
+def diffr(beamline):
+    diffr = beamline.diffractometer
+    for motor in diffr.get_motors().values():
+        if hasattr(motor, "set_velocity"):
+            motor.set_velocity(1e6)
+    diffr.set_value_motors(
+        {"kappa": 0, "kappa_phi": 0, "phiy": 0.1, "sampx": 0.2, "sampy": -0.1}
+    )
+    diffr.kappa_geometry = TRUE
+    yield diffr
+    diffr.kappa_geometry = None
+
+
+def translations(diffr):
+    return diffr.get_value_motors(list(TRANSLATIONS))
+
+
+def test_mockup_kappa_motors(diffr):
+    assert isinstance(diffr.kappa, KappaCorrectedMotor)
+    assert diffr.kappa_correction_active("kappa")
+
+
+def expected_after(diffr, start, kappa, phi):
+    directions = diffr._kappa_directions()
+    t1 = kgeo.motors_to_t(start, directions)
+    t2 = TRUE.corrected_translation(t1, 0, 0, kappa, phi)
+    return kgeo.t_to_motors(t2, directions)
+
+
+def test_motor_move_is_corrected(diffr):
+    start = translations(diffr)
+    diffr.kappa.set_value(40, timeout=None)
+    assert diffr.kappa.get_value() == pytest.approx(40)
+    assert translations(diffr) == pytest.approx(expected_after(diffr, start, 40, 0))
+
+
+def test_set_value_motors_is_corrected(diffr):
+    start = translations(diffr)
+    diffr.set_value_motors({"kappa": 30, "kappa_phi": 120})
+    assert translations(diffr) == pytest.approx(expected_after(diffr, start, 30, 120))
+
+
+def test_no_correction_with_translations(diffr):
+    target = {"kappa": 30, "phiy": 0.3, "sampx": 0.1, "sampy": 0.0}
+    diffr.set_value_motors(target)
+    assert translations(diffr) == pytest.approx({r: target[r] for r in TRANSLATIONS})
+
+
+def test_no_correction_same_angle(diffr):
+    start = translations(diffr)
+    diffr.kappa.set_value(diffr.kappa.get_value(), timeout=None)
+    assert translations(diffr) == pytest.approx(start)
+
+
+def test_correction_disabled(diffr):
+    start = translations(diffr)
+    diffr.kappa.kappa_correction = False
+    try:
+        diffr.kappa.set_value(40, timeout=None)
+    finally:
+        diffr.kappa.kappa_correction = True
+    assert translations(diffr) == pytest.approx(start)
+
+
+def test_no_correction_without_calibration(diffr):
+    diffr.kappa_geometry = None
+    start = translations(diffr)
+    diffr.kappa.set_value(40, timeout=None)
+    assert translations(diffr) == pytest.approx(start)
+
+
+def fake_centre(diffr, noise=0.0, seed=0):
+    """Centres the ball of the TRUE geometry at the current angles."""
+    rng = np.random.default_rng(seed)
+
+    def centre():
+        pos = diffr.get_value_motors(["kappa", "kappa_phi"])
+        t = centred_t(pos["kappa"], pos["kappa_phi"]) + rng.normal(0, noise, 3)
+        return kgeo.t_to_motors(t, diffr._kappa_directions())
+
+    return centre
+
+
+def test_calibrate_kappa(diffr, tmp_path):
+    diffr.kappa_geometry = None
+    diffr.kappa_calibration_file = str(tmp_path / "kappa.json")
+    start = diffr.get_value_motors(["kappa", "kappa_phi", *TRANSLATIONS])
+    steps = []
+
+    geo = diffr.calibrate_kappa(
+        GRID, centre=fake_centre(diffr, 1e-4), step_cb=lambda *a: steps.append(a)
+    )
+
+    assert len(steps) == len(GRID)
+    assert geo.rms < 2e-4
+    assert diffr.kappa_geometry is geo
+    assert kgeo.load_calibration(tmp_path / "kappa.json").rms == pytest.approx(geo.rms)
+    end = diffr.get_value_motors(["kappa", "kappa_phi", *TRANSLATIONS])
+    assert end == pytest.approx(start)
+
+
+def test_calibrate_kappa_prepositions(diffr):
+    """After a few steps each move lands close to the centred position."""
+    diffr.kappa_geometry = None
+    errors = []
+    centre = fake_centre(diffr)
+
+    def check():
+        before = diffr.get_value_motors(list(TRANSLATIONS))
+        after = centre()
+        errors.append(max(abs(before[r] - after[r]) for r in TRANSLATIONS))
+        return after
+
+    diffr.calibrate_kappa(GRID, centre=check, save=False)
+    assert max(errors[6:]) < 0.01
+
+
+def test_calibrate_kappa_bad_fit(diffr, tmp_path):
+    diffr.kappa_geometry = None
+    diffr.kappa_calibration_file = str(tmp_path / "kappa.json")
+    with pytest.raises(RuntimeError, match="residual"):
+        diffr.calibrate_kappa(GRID, centre=fake_centre(diffr, 0.05))
+    assert diffr.kappa_geometry is None
+    assert not (tmp_path / "kappa.json").exists()
+
+
+def test_calibrate_kappa_restores_on_error(diffr):
+    start = diffr.get_value_motors(["kappa", "kappa_phi", *TRANSLATIONS])
+
+    def failing():
+        msg = "No loop detected"
+        raise RuntimeError(msg)
+
+    with pytest.raises(RuntimeError, match="No loop"):
+        diffr.calibrate_kappa(GRID, centre=failing)
+    end = diffr.get_value_motors(["kappa", "kappa_phi", *TRANSLATIONS])
+    assert end == pytest.approx(start)
+
+
+def test_load_calibration_file(diffr, tmp_path, monkeypatch):
+    path = tmp_path / "kappa.json"
+    kgeo.save_calibration(path, TRUE)
+    diffr.kappa_geometry = None
+    monkeypatch.setattr(diffr, "get_property", lambda name, default=None: str(path))
+    diffr._load_kappa_calibration()
+    assert diffr.kappa_calibration_file == str(path)
+    assert diffr.kappa_geometry.d_kappa == pytest.approx(TRUE.d_kappa)
+
+
+def test_action(monkeypatch):
+    calls = {}
+
+    def calibrate(angles, save, step_cb):
+        calls["angles"], calls["save"] = angles, save
+        step_cb(0, 0.0, 0.0, np.zeros(3))
+        return SimpleNamespace(rms=0.0012)
+
+    published = []
+    dp = SimpleNamespace(
+        register=lambda *a, **k: None,
+        start=lambda _id: None,
+        stop=lambda _id: None,
+        pub=lambda _id, data: published.append(data),
+        log_message=lambda *a: None,
+    )
+    monkeypatch.setattr(
+        HWR,
+        "beamline",
+        SimpleNamespace(
+            diffractometer=SimpleNamespace(calibrate_kappa=calibrate),
+            data_publisher=dp,
+        ),
+    )
+    cmd = KappaCalibration(None, "Kappa Calibration", "kappa_calibration")
+    result = cmd.kappa_calibration(KappaCalibrationParams(kappa_steps=3, save=False))
+    assert len(calls["angles"]) == 12
+    assert calls["save"] is False
+    assert published == [{"x": 1, "y": 0.0}]
+    assert "1.2 um" in result

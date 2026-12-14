@@ -109,10 +109,15 @@ class ESRFBeamlineActionsProxy(BeamlineActions):
                     # self.log.exception("")
                     pass
 
+        # annotated and other configured commands
+        super().init()
+
     def execute_command(self, name, args):
         cmd = getattr(self, name, None)
 
-        if cmd:
+        if name in self._annotated_command_dict:
+            self._execute_annotated_command(name, args)
+        elif cmd:
             self._bliss_session_call(name, args)
         else:
             self._execute_command(name, args)
@@ -122,4 +127,4 @@ class ESRFBeamlineActionsProxy(BeamlineActions):
         Returns:
             (list): List of object
         """
-        return self.ctrl_list + self.hwobj_list
+        return self.ctrl_list + self.hwobj_list + self._command_list
