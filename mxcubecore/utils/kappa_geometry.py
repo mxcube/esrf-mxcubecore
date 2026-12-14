@@ -48,14 +48,16 @@ class KappaGeometry:
         d_kappa, d_phi: axis directions.
         a_kappa, a_phi: a point on each axis [mm].
         rms: fit residual [mm], if fitted.
+        residuals: residual per fitted sample [mm], if fitted.
     """
 
-    def __init__(self, d_kappa, a_kappa, d_phi, a_phi, rms=None):
+    def __init__(self, d_kappa, a_kappa, d_phi, a_phi, rms=None, residuals=None):
         self.d_kappa = np.asarray(d_kappa, float) / np.linalg.norm(d_kappa)
         self.d_phi = np.asarray(d_phi, float) / np.linalg.norm(d_phi)
         self.a_kappa = np.asarray(a_kappa, float)
         self.a_phi = np.asarray(a_phi, float)
         self.rms = rms
+        self.residuals = residuals
 
     def g(self, kappa, phi, m):
         """Crystal position relative to the table reference.
@@ -128,6 +130,14 @@ class KappaGeometry:
         )
 
 
+class CalibrationRejected(RuntimeError):
+    """Fit residual above the limit; the rejected fit is in .geometry."""
+
+    def __init__(self, msg, geometry):
+        super().__init__(msg)
+        self.geometry = geometry
+
+
 def _unit(theta, phi):
     return np.array(
         [np.cos(theta), np.sin(theta) * np.cos(phi), np.sin(theta) * np.sin(phi)]
@@ -148,7 +158,7 @@ def fit_calibration(samples, d_kappa0=D_KAPPA0, d_phi0=D_PHI0):
         d_kappa0, d_phi0: initial axis directions.
 
     Returns:
-        KappaGeometry, with rms set [mm].
+        KappaGeometry, with rms and residuals set [mm].
     """
     samples = [(k, p, np.asarray(t, float)) for k, p, t in samples]
     if len({k for k, _, _ in samples}) < 2 or len(samples) < 5:
@@ -177,8 +187,9 @@ def fit_calibration(samples, d_kappa0=D_KAPPA0, d_phi0=D_PHI0):
     )
     sol = least_squares(residuals, x0)
     d_k, a_k, d_p, a_p, _ = unpack(sol.x)
-    rms = float(np.sqrt(np.mean(sol.fun[:-3] ** 2)))
-    return KappaGeometry(d_k, a_k, d_p, a_p, rms)
+    res = sol.fun[:-3].reshape(-1, 3)
+    rms = float(np.sqrt(np.mean(res**2)))
+    return KappaGeometry(d_k, a_k, d_p, a_p, rms, np.linalg.norm(res, axis=1))
 
 
 def save_calibration(path, geometry, samples=()):

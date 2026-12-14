@@ -225,17 +225,24 @@ def test_load_calibration_file(diffr, tmp_path, monkeypatch):
 def test_action(monkeypatch):
     calls = {}
 
-    def calibrate(angles, save, step_cb):
+    def calibrate(angles, save, step_cb, zoom_levels):
         calls["angles"], calls["save"] = angles, save
-        step_cb(0, 0.0, 0.0, np.zeros(3))
-        return SimpleNamespace(rms=0.0012)
+        calls["zoom_levels"] = zoom_levels
+        step_cb(0, 0.0, 0.0, np.array([0.5, 0.1, 0.2]), None)
+        step_cb(1, 0.0, 60.0, np.array([0.5, 0.1, 0.2]), np.array([0.5, 0.1, 0.201]))
+        return SimpleNamespace(
+            rms=0.0012,
+            residuals=np.full(len(angles), 0.001),
+            d_kappa=TRUE.d_kappa,
+            d_phi=TRUE.d_phi,
+        )
 
-    published = []
+    published, registered = {}, []
     dp = SimpleNamespace(
-        register=lambda *a, **k: None,
+        register=lambda _id, *a, **k: registered.append((_id, k["receiver"])),
         start=lambda _id: None,
         stop=lambda _id: None,
-        pub=lambda _id, data: published.append(data),
+        pub=lambda _id, data: published.setdefault(_id, []).append(data),
         log_message=lambda *a: None,
     )
     monkeypatch.setattr(
@@ -248,10 +255,19 @@ def test_action(monkeypatch):
     )
     cmd = KappaCalibration(None, "Kappa Calibration", "kappa_calibration")
     result = cmd.kappa_calibration(KappaCalibrationParams(kappa_steps=3, save=False))
-    assert len(calls["angles"]) == 12
+    assert len(calls["angles"]) == 18
     assert calls["save"] is False
-    assert published == [{"x": 1, "y": 0.0}]
+    assert calls["zoom_levels"] == [1, 7]
+    assert {r for _, r in registered} == {"kappa_calibration"}
+    assert published["kappa_calibration_positions"][0] == pytest.approx(
+        {"x": 0.1, "y": 0.2, "z": 0.0}
+    )
+    assert published["kappa_calibration_prediction"] == [
+        pytest.approx({"x": 2, "y": 1.0, "z": 0.0})
+    ]
+    assert len(published["kappa_calibration_residuals"]) == 18
     assert "1.2 um" in result
+    assert "24." in result
 
 
 def test_same_angle_is_plain_move(diffr, monkeypatch):
@@ -276,9 +292,47 @@ def test_md_waits_for_move_start(monkeypatch):
 
     monkeypatch.setattr(MicroDiffractometer, "_ready", property(ready))
     md = MicroDiffractometer("md")
-    md.motors_hwobj_dict = {"kappa": SimpleNamespace(actuator_name="Kappa")}
+    md.motors_hwobj_dict = {
+        "kappa": SimpleNamespace(actuator_name="Kappa", get_value=lambda: 10.0)
+    }
     md._exporter = SimpleNamespace(execute=lambda *a: None)
     monkeypatch.setattr(md, "update_state", lambda *a: None)
     md.set_value_motors({"kappa": 10.0})
     assert seen[-1] == "Ready"
     assert "Busy" in seen
+
+
+def test_md_waits_for_positions(monkeypatch):
+    """The MD can be Ready while the mini-kappa still moves."""
+    from mxcubecore.HardwareObjects.MicroDiffractometer import (  # noqa: PLC0415
+        MicroDiffractometer,
+    )
+
+    monkeypatch.setattr(MicroDiffractometer, "_ready", property(lambda self: True))
+    readings = iter([0.0, 5.0, 9.0])
+    md = MicroDiffractometer("md")
+    kappa = SimpleNamespace(actuator_name="Kappa", _tolerance=1e-3)
+    kappa.get_value = lambda: next(readings, 30.0)
+    md.motors_hwobj_dict = {"kappa": kappa}
+    md._exporter = SimpleNamespace(execute=lambda *a: None)
+    monkeypatch.setattr(md, "update_state", lambda *a: None)
+    md._wait_busy = lambda: None
+    md.set_value_motors({"kappa": 30.0})
+    assert kappa.get_value() == 30.0
+    assert next(readings, None) is None
+
+
+def test_centre_pin_zoom_levels(diffr, monkeypatch):
+    zooms, finders = [], []
+    centring = SimpleNamespace(
+        loop_finder=None,
+        centre_sample=lambda loop_finder: finders.append(loop_finder) or {"x": 1},
+    )
+    monkeypatch.setattr(
+        "mxcubecore.HardwareObjects.sample_centring.get_optical_centring",
+        lambda: centring,
+    )
+    monkeypatch.setattr(diffr, "_set_zoom", zooms.append)
+    assert diffr._centre_pin([1, 7]) == {"x": 1}
+    assert zooms == [1, 7]
+    assert finders == ["ball", "ball"]
