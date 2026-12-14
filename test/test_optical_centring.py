@@ -1,6 +1,7 @@
 """Tests for optical centring and the loop finders."""
 
 import math
+from pathlib import Path
 from types import SimpleNamespace
 
 import gevent
@@ -294,3 +295,60 @@ def test_centre_sample_loop_finder(monkeypatch):
     assert ho.centre_sample(loop_finder="bbox") == {"sampx": 1.0}
     assert seen == ["BBoxLoopFinder"]
     assert ho.loop_finder is configured
+
+
+def pin_image(centre, radius=40, angle=0.0, size=(1024, 1280)):
+    """Synthetic back-lit ball tipped pin with vignetting."""
+    import cv2  # noqa: PLC0415
+
+    h, w = size
+    yy, xx = np.mgrid[0:h, 0:w]
+    light = 230 - 80 * (((xx - w / 2) / w) ** 2 + ((yy - h / 2) / h) ** 2)
+    img = np.repeat(light[..., None], 3, 2).astype(np.uint8)
+    cx, cy = centre
+    d = np.array([np.cos(np.radians(angle)), np.sin(np.radians(angle))])
+    base = np.array([cx, cy]) - d * 2000
+    neck = np.array([cx, cy]) - d * radius * 0.8
+    normal = np.array([-d[1], d[0]])
+    taper = np.array(
+        [
+            base + normal * 150,
+            neck + normal * radius * 0.5,
+            neck - normal * radius * 0.5,
+            base - normal * 150,
+        ]
+    ).astype(np.int32)
+    cv2.fillPoly(img, [taper], (20, 15, 15))
+    cv2.circle(img, (int(round(cx)), int(round(cy))), radius, (20, 15, 15), -1)
+    return cv2.GaussianBlur(img, (5, 5), 1.5)
+
+
+@pytest.mark.parametrize(
+    ("centre", "radius", "angle"),
+    [((640, 512), 40, 0), ((700, 450), 75, 30), ((500, 600), 6, -20)],
+)
+def test_ball_tip_finder(centre, radius, angle):
+    from mxcubecore.utils.loop_finders import create_loop_finder  # noqa: PLC0415
+
+    finder = create_loop_finder("ball")
+    image = pin_image(centre, radius, angle)
+    found, r = finder.find_ball(image)
+    assert found == pytest.approx(centre, abs=1.0)
+    assert r == pytest.approx(radius, abs=1.5)
+    assert finder.find(np.zeros_like(image) + 200) is None
+
+
+@pytest.mark.parametrize(
+    ("name", "centre"),
+    [("ball_pin_zoom1.jpg", (483.6, 514.1)), ("ball_pin_zoom7.jpg", (596.4, 478.8))],
+)
+def test_ball_tip_finder_real(name, centre):
+    """Snapshots from an MD kappa calibration (centres agree with the
+    previous calibration routine)."""
+    import cv2  # noqa: PLC0415
+
+    from mxcubecore.utils.loop_finders import create_loop_finder  # noqa: PLC0415
+
+    path = str(Path(__file__).parent / "data" / name)
+    image = cv2.cvtColor(cv2.imread(path), cv2.COLOR_BGR2RGB)
+    assert create_loop_finder("ball").find(image) == pytest.approx(centre, abs=1.0)
