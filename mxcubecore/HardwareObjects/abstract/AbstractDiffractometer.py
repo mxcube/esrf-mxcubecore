@@ -509,6 +509,8 @@ class AbstractDiffractometer(HardwareObject):
         if not self.in_kappa_mode:
             msg = "Kappa calibration needs a mini-kappa head"
             raise RuntimeError(msg)
+        if self.get_phase() != DiffractometerPhase.CENTRE:
+            self.set_phase(DiffractometerPhase.CENTRE, timeout=120)
         centre = centre or self._centre_pin
         directions = self._kappa_directions()
         start = self._kappa_positions()
