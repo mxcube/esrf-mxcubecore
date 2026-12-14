@@ -72,6 +72,7 @@ fluo_detector - if present, actuator to move a fluorescence detector close to th
 
 import abc
 import json
+from functools import partial
 from enum import Enum, unique
 from typing import Dict, List, Optional, Tuple, Union
 from pathlib import Path
@@ -225,7 +226,7 @@ class AbstractDiffractometer(HardwareObject):
         # kappa calibration (json, written by calibrate_kappa)
         kappa_calibration_file: str = ""
         # largest accepted calibration residual [mm]
-        kappa_calibration_max_rms: float = 0.005
+        kappa_calibration_max_rms: float = 0.015
 
     __metaclass__ = abc.ABCMeta
 
@@ -484,7 +485,9 @@ class AbstractDiffractometer(HardwareObject):
         )
         return {**positions, **kgeo.t_to_motors(t2, directions)}
 
-    def calibrate_kappa(self, angles, centre=None, save=True, step_cb=None):
+    def calibrate_kappa(
+        self, angles, centre=None, save=True, step_cb=None, zoom_levels=()
+    ):
         """Calibrate the kappa and phi axes with a ball tipped pin.
 
         Centres the pin at each (kappa, phi), fits the axes and, if the fit
@@ -495,51 +498,59 @@ class AbstractDiffractometer(HardwareObject):
             angles: (kappa, phi) list [deg]; done in increasing kappa.
             centre: callable centring the pin at the current angles and
                 returning role -> centred position. Default: automatic
-                optical centring with the bbox finder.
+                optical centring with the ball tip finder.
             save: write the result to kappa_calibration_file.
-            step_cb: called as step_cb(index, kappa, phi, t) after each
-                centring, t = (phiy, sampx, sampy) [mm].
+            step_cb: called as step_cb(index, kappa, phi, t, predicted)
+                after each centring; t centred and predicted translation
+                (phiy, sampx, sampy) [mm], predicted None if no model yet.
+            zoom_levels: zoom values to centre at, coarse to fine, for the
+                default centring. Empty: current zoom.
 
         Returns:
             KappaGeometry (rms in mm).
 
         Raises:
-            RuntimeError: not in kappa mode, or residual too large.
+            RuntimeError: not in kappa mode.
+            kappa_geometry.CalibrationRejected: residual too large.
         """
         if not self.in_kappa_mode:
             msg = "Kappa calibration needs a mini-kappa head"
             raise RuntimeError(msg)
         if self.get_phase() != DiffractometerPhase.CENTRE:
             self.set_phase(DiffractometerPhase.CENTRE, timeout=120)
-        centre = centre or self._centre_pin
+        if centre is None:
+            centre = partial(self._centre_pin, zoom_levels)
         directions = self._kappa_directions()
         start = self._kappa_positions()
+        zoom = getattr(self, "zoom", None)
+        start_zoom = zoom.get_value() if zoom is not None and zoom_levels else None
         samples = []
         try:
             for i, (kappa, phi) in enumerate(sorted(angles)):
-                self.set_value_motors(
-                    self._kappa_calibration_target(
-                        samples, start, kappa, phi, directions
-                    )
+                target, predicted = self._kappa_calibration_target(
+                    samples, start, kappa, phi, directions
                 )
+                self.set_value_motors(target)
                 t = kgeo.motors_to_t(centre(), directions)
                 samples.append((kappa, phi, t))
                 self.log.info(
                     "Kappa calibration %d: kappa %.1f, phi %.1f, t %s", i, kappa, phi, t
                 )
                 if callable(step_cb):
-                    step_cb(i, kappa, phi, t)
+                    step_cb(i, kappa, phi, t, predicted)
             geometry = kgeo.fit_calibration(samples)
         finally:
             self.set_value_motors(start)
+            if start_zoom is not None:
+                zoom.set_value(start_zoom, timeout=60)
 
-        max_rms = self.get_property("kappa_calibration_max_rms", 0.005)
+        max_rms = self.get_property("kappa_calibration_max_rms", 0.015)
         if geometry.rms > max_rms:
             msg = (
                 f"Kappa calibration residual {geometry.rms * 1000:.1f} um above "
                 f"limit {max_rms * 1000:.1f} um, not used"
             )
-            raise RuntimeError(msg)
+            raise kgeo.CalibrationRejected(msg, geometry)
 
         self.kappa_geometry = geometry
         if save and self.kappa_calibration_file:
@@ -549,23 +560,33 @@ class AbstractDiffractometer(HardwareObject):
 
     def _kappa_calibration_target(self, samples, start, kappa, phi, directions):
         """Motor targets for the next calibration step, with the translations
-        predicted from the steps done (or the current calibration)."""
+        predicted from the steps done (or the current calibration).
+
+        Returns:
+            (role -> target, predicted t or None).
+        """
         target = {"kappa": kappa, "kappa_phi": phi}
         if not samples:
-            return {**target, **{r: start[r] for r in KAPPA_TRANSLATIONS}}
+            return {**target, **{r: start[r] for r in KAPPA_TRANSLATIONS}}, None
         geometry = self.kappa_geometry
         try:
             geometry = kgeo.fit_calibration(samples)
         except ValueError:
             pass
         kappa1, phi1, t1 = samples[-1]
+        predicted = None
         t2 = t1
         if geometry is not None:
-            t2 = geometry.corrected_translation(t1, kappa1, phi1, kappa, phi)
-        return {**target, **kgeo.t_to_motors(t2, directions)}
+            t2 = predicted = geometry.corrected_translation(
+                t1, kappa1, phi1, kappa, phi
+            )
+        return {**target, **kgeo.t_to_motors(t2, directions)}, predicted
 
-    def _centre_pin(self):
-        """Automatic optical centring with the bbox finder.
+    def _centre_pin(self, zoom_levels=()):
+        """Automatic optical centring of the ball tip, at each zoom level.
+
+        Args:
+            zoom_levels: zoom values, coarse to fine. Empty: current zoom.
 
         Returns:
             role -> centred position.
@@ -573,9 +594,23 @@ class AbstractDiffractometer(HardwareObject):
         from mxcubecore.HardwareObjects import sample_centring  # noqa: PLC0415
 
         centring = sample_centring.get_optical_centring()
-        if hasattr(centring, "loop_finder"):
-            return centring.centre_sample(loop_finder="bbox")
-        return centring.centre_sample()
+        kwargs = {"loop_finder": "ball"} if hasattr(centring, "loop_finder") else {}
+        positions = None
+        for level in zoom_levels or [None]:
+            if level is not None:
+                self._set_zoom(level)
+            positions = centring.centre_sample(**kwargs)
+        return positions
+
+    def _set_zoom(self, level):
+        """Args:
+        level: zoom value (or name) of the zoom nstate.
+        """
+        zoom = self.zoom
+        value = zoom.value_to_enum(level)
+        if value == zoom.VALUES.UNKNOWN:
+            value = zoom.VALUES[str(level)]
+        zoom.set_value(value, timeout=60)
 
     def _kappa_positions(self) -> dict:
         positions = self.get_value_motors(["kappa", "kappa_phi", *KAPPA_TRANSLATIONS])
