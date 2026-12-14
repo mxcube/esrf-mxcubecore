@@ -32,10 +32,19 @@ class KappaCalibrationParams(BaseModel):
     kappa_max: float = Field(240, gt=0, le=240, description="(deg)")
     kappa_steps: int = Field(9, ge=2, le=25, description="kappa values from 0")
     phi_steps: int = Field(6, ge=2, le=36, description="phi values over 360 deg")
-    zoom_levels: list[int] = Field(
-        [1, 7], description="centring zoom levels, coarse to fine"
+    # text, not a list: shown as a plain input field
+    zoom_levels: str = Field(
+        "1, 7",
+        pattern=r"^\s*\d+(\s*,\s*\d+)*\s*$",
+        description="centring zoom levels, coarse to fine, e.g. 1, 5, 7",
     )
     save: bool = Field(True, description="save as the calibration in use")
+
+    def zoom_list(self):
+        """Returns:
+        zoom_levels as a list of int.
+        """
+        return [int(v) for v in self.zoom_levels.split(",")]
 
 
 def calibration_angles(kappa_max, kappa_steps, phi_steps):
@@ -128,7 +137,7 @@ class KappaCalibration(AnnotatedCommand):
 
         try:
             geometry = HWR.beamline.diffractometer.calibrate_kappa(
-                angles, save=data.save, step_cb=step, zoom_levels=data.zoom_levels
+                angles, save=data.save, step_cb=step, zoom_levels=data.zoom_list()
             )
         except CalibrationRejected as ex:
             show_residuals(ex.geometry)
