@@ -69,6 +69,9 @@ class OpticalCentring(AbstractOpticalCentring):
     def __init__(self, name):
         super().__init__(name)
         self.loop_finder = None
+        # image_cb(image, omega, point) for each analysed image, or None
+        self.image_cb = None
+        self._last_image = None
 
     def init(self):
         super().init()
@@ -83,27 +86,31 @@ class OpticalCentring(AbstractOpticalCentring):
     def find_loop(self, sample_view, chi_angle=0):
         """Loop position (x, y) in the current image, or None."""
         image = sample_view.get_snapshot(overlay=False, return_as_array=True)
+        self._last_image = image
         return self.loop_finder.find(image, chi_angle)
 
-    def centre_sample(self, n_points=3, loop_finder=None):
+    def centre_sample(self, n_points=3, loop_finder=None, image_cb=None):
         """See AbstractOpticalCentring.centre_sample.
 
         Args:
             n_points: centring points.
             loop_finder: finder name (e.g. bbox) to use instead of the
                 configured one.
+            image_cb: called as image_cb(image, omega, point) for each
+                analysed image; point None if nothing found.
 
         Returns:
             role -> centred position.
         """
-        if loop_finder is None:
-            return super().centre_sample(n_points)
         configured = self.loop_finder
-        self.loop_finder = create_loop_finder(loop_finder)
+        if loop_finder is not None:
+            self.loop_finder = create_loop_finder(loop_finder)
+        self.image_cb = image_cb
         try:
             return super().centre_sample(n_points)
         finally:
             self.loop_finder = configured
+            self.image_cb = None
 
     def auto_centre(self, geometry, sample_view, n_points, msg_cb, new_point_cb):
         omega = geometry.omega
@@ -116,6 +123,11 @@ class OpticalCentring(AbstractOpticalCentring):
         def locate():
             self._settle(omega)
             point = self.find_loop(sample_view, geometry.chi_angle)
+            if callable(self.image_cb) and self._last_image is not None:
+                try:
+                    self.image_cb(self._last_image, omega.get_value(), point)
+                except Exception:
+                    log.exception("Centring image callback failed")
             if point is not None:
                 notify("Loop found at (%d, %d)" % point)
                 if callable(new_point_cb):
