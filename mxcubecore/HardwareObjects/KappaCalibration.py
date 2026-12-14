@@ -114,6 +114,9 @@ class KappaCalibration(AnnotatedCommand):
         """
         angles = calibration_angles(data.kappa_max, data.kappa_steps, data.phi_steps)
         plots = _Plots()
+        kappas = sorted({k for k, _ in angles})
+        for key in _Plots.SOURCES:
+            plots.log(key, f"Colour: kappa {kappas[0]:.0f} to {kappas[-1]:.0f} deg")
 
         def step(i, kappa, phi, t, predicted):
             msg = (
@@ -127,7 +130,6 @@ class KappaCalibration(AnnotatedCommand):
                 plots.pub("prediction", i + 1, error, kappa)
                 msg += f", pre-positioning error {error:.1f} um"
             user_log.info(msg)
-            plots.log("positions", msg)
 
         def show_residuals(geometry):
             for i, ((kappa, _), res) in enumerate(
