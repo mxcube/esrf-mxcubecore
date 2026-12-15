@@ -76,6 +76,8 @@ from functools import partial
 from enum import Enum, unique
 from typing import Dict, List, Optional, Tuple, Union
 from pathlib import Path
+
+import numpy as np
 from pydantic import BaseModel, Field, ValidationError
 
 from mxcubecore.BaseHardwareObjects import HardwareObject, HardwareObjectState
@@ -570,11 +572,15 @@ class AbstractDiffractometer(HardwareObject):
             )
         return {**target, **kgeo.t_to_motors(t2, directions)}, predicted
 
-    def _centre_pin(self, zoom_levels=()):
-        """Automatic optical centring of the ball tip, at each zoom level.
+    def _centre_pin(self, zoom_levels=(), n_points=4, tolerance=0.002, max_rounds=3):
+        """Automatic optical centring of the ball tip at each zoom level;
+        repeated at the last one until the correction is below tolerance.
 
         Args:
             zoom_levels: zoom values, coarse to fine. Empty: current zoom.
+            n_points: centring points (> 3 gives a fit residual).
+            tolerance: correction to stop repeating [mm].
+            max_rounds: centrings at the last zoom level.
 
         Returns:
             role -> centred position.
@@ -582,12 +588,31 @@ class AbstractDiffractometer(HardwareObject):
         from mxcubecore.HardwareObjects import sample_centring  # noqa: PLC0415
 
         centring = sample_centring.get_optical_centring()
-        kwargs = {"loop_finder": "ball"} if hasattr(centring, "loop_finder") else {}
+        kwargs = {"n_points": n_points}
+        if hasattr(centring, "loop_finder"):
+            kwargs["loop_finder"] = "ball"
+        levels = list(zoom_levels) or [None]
+        directions = self._kappa_directions()
         positions = None
-        for level in zoom_levels or [None]:
+        for i, level in enumerate(levels):
             if level is not None:
                 self._set_zoom(level)
-            positions = centring.centre_sample(**kwargs)
+            rounds = max_rounds if i == len(levels) - 1 else 1
+            for n in range(rounds):
+                before = self.get_value_motors(list(KAPPA_TRANSLATIONS))
+                positions = centring.centre_sample(**kwargs)
+                correction = np.linalg.norm(
+                    kgeo.motors_to_t(positions, directions)
+                    - kgeo.motors_to_t(before, directions)
+                )
+                self.log.info(
+                    "Pin centring, zoom %s round %d: correction %.1f um",
+                    level,
+                    n + 1,
+                    correction * 1000,
+                )
+                if correction < tolerance:
+                    break
         return positions
 
     def _set_zoom(self, level):
