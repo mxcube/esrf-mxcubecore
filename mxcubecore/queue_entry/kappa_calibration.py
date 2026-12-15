@@ -3,7 +3,7 @@ saving every centring image in the task's data folder.
 
 Runs the same routine as the KappaCalibration beamline action. Output in
 <data folder>/<prefix>_<run>/:
-    kappa_<K>_kappaPhi_<P>_zoom_<Z>_<round>/snapshot_<omega>.png
+    kappa_<K>_kappaPhi_<P>_zoom_<Z>_<round>_snapshot_<omega>.png
     detections.txt       ball position found in each image
     results.txt          centred translations per step
     positions.json       all centring motor positions per step
@@ -132,17 +132,16 @@ class CalibrationWriter:
             omega: omega of the image [deg].
             point: ball position (x, y) [px] or None.
         """
-        folder = f"kappa_{kappa:.0f}_kappaPhi_{phi:.0f}_zoom_{zoom}_{rnd}"
-        name = _free_name(
-            self.directory / folder, f"snapshot_{round(omega) % 360:03d}", ".png"
+        stem = (
+            f"kappa_{kappa:.0f}_kappaPhi_{phi:.0f}_zoom_{zoom}_{rnd}"
+            f"_snapshot_{round(omega) % 360:03d}"
         )
+        name = _free_name(self.directory, stem, ".png")
         if self.save_images:
-            name.parent.mkdir(parents=True, exist_ok=True)
             Image.fromarray(image).save(name)
         x, y = point if point is not None else (math.nan, math.nan)
         with (self.directory / "detections.txt").open("a") as f:
-            rel = name.relative_to(self.directory)
-            f.write(f"{rel} {omega:.3f} {x:.1f} {y:.1f}\n")
+            f.write(f"{name.name} {omega:.3f} {x:.1f} {y:.1f}\n")
 
     def step(self, i, kappa, phi, t, predicted, error):
         """Record one centred step (step_hook of run_calibration).

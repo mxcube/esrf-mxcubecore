@@ -411,11 +411,12 @@ def test_calibration_writer(tmp_path):
     image = np.zeros((8, 10, 3), np.uint8)
     writer.image(30.0, 60.0, 7, 2, image, 450.2, (5.0, 6.0))
     writer.image(30.0, 60.0, 7, 2, image, 90.0, None)
-    folder = tmp_path / "run" / "kappa_30_kappaPhi_60_zoom_7_2"
-    assert sorted(p.name for p in folder.iterdir()) == [
-        "snapshot_090.png",
-        "snapshot_090_1.png",
+    run = tmp_path / "run"
+    assert sorted(p.name for p in run.glob("*.png")) == [
+        "kappa_30_kappaPhi_60_zoom_7_2_snapshot_090.png",
+        "kappa_30_kappaPhi_60_zoom_7_2_snapshot_090_1.png",
     ]
+    assert not [p for p in run.iterdir() if p.is_dir()]
     detections = (tmp_path / "run" / "detections.txt").read_text().splitlines()
     assert detections[1].endswith("450.200 5.0 6.0")
     assert detections[2].endswith("nan nan")
