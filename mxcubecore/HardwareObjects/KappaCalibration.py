@@ -115,8 +115,9 @@ def run_calibration(data, plots, step_hook=None, image_cb=None):
     Args:
         data: KappaCalibrationParams.
         plots: CalibrationPlots.
-        step_hook: called as step_hook(index, kappa, phi, t, error) after
-            each step; error [um] or None.
+        step_hook: called as step_hook(index, kappa, phi, t, predicted,
+            error) after each step; t, predicted (phiy, sampx, sampy) [mm],
+            predicted and error [um] None without a model yet.
         image_cb: see AbstractDiffractometer.calibrate_kappa.
 
     Returns:
@@ -144,7 +145,7 @@ def run_calibration(data, plots, step_hook=None, image_cb=None):
             msg += f", correction error {error:.1f} um"
         user_log.info(msg)
         if callable(step_hook):
-            step_hook(i, kappa, phi, t, error)
+            step_hook(i, kappa, phi, t, predicted, error)
 
     def show_residuals(geometry):
         for i, ((kappa, _), res) in enumerate(

@@ -406,7 +406,8 @@ def test_calibration_writer(tmp_path):
         CalibrationWriter,
     )
 
-    writer = CalibrationWriter(tmp_path / "run")
+    positions = {"omega": 90.0, "phiy": 0.5, "kappa": 30.0, "zoom": "LEVEL7"}
+    writer = CalibrationWriter(tmp_path / "run", read_positions=lambda: positions)
     image = np.zeros((8, 10, 3), np.uint8)
     writer.image(30.0, 60.0, 7, 2, image, 450.2, (5.0, 6.0))
     writer.image(30.0, 60.0, 7, 2, image, 90.0, None)
@@ -420,13 +421,20 @@ def test_calibration_writer(tmp_path):
     assert detections[2].endswith("nan nan")
     samples = [(k, p, centred_t(k, p)) for k, p in GRID[:8]]
     for i, (kappa, phi, t) in enumerate(samples):
-        writer.step(i, kappa, phi, t, None if i == 0 else 1.5)
+        predicted = None if i == 0 else t + 0.001
+        writer.step(i, kappa, phi, t, predicted, None if i == 0 else 1.5)
     writer.finish(kgeo.fit_calibration(samples), "done")
     results = (tmp_path / "run" / "results.txt").read_text().splitlines()
     assert len(results) == 10 and results[-1] == "# done"
     assert results[1].endswith(" nan") and results[2].endswith(" 1.5")
     saved = json.loads((tmp_path / "run" / "kappa_calibration.json").read_text())
     assert len(saved["samples"]) == 8
+    steps = json.loads((tmp_path / "run" / "positions.json").read_text())
+    assert [s["step"] for s in steps] == list(range(1, 9))
+    assert steps[0]["positions"] == positions
+    assert steps[0]["predicted"] is None
+    assert steps[1]["predicted"]["sampx"] == pytest.approx(samples[1][2][1] + 0.001)
+    assert steps[1]["correction_error_um"] == 1.5
 
 
 def test_kappa_calibration_task_discovered():
@@ -437,3 +445,14 @@ def test_kappa_calibration_task_discovered():
     params = entry.DATA_MODEL.model_fields["user_collection_parameters"].annotation
     assert params().zoom_list() == [1, 7]
     assert params().save_images is True
+
+
+def test_beamline_positions(beamline):
+    from mxcubecore.queue_entry.kappa_calibration import (  # noqa: PLC0415
+        _beamline_positions,
+    )
+
+    positions = _beamline_positions()
+    assert set(beamline.sample_view.centring_motors) <= set(positions)
+    assert isinstance(positions["omega"], float)
+    assert "zoom" in positions
