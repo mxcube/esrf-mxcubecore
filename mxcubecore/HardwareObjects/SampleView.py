@@ -319,11 +319,11 @@ class SampleView(AbstractSampleView):
         y = (sy + new_pos_dict.get("phiz")) * pixels_per_mm_y + beam_pos_y
         return int(x), int(y)
 
-    def start_manual_centring(self, nb_click: int = 3):
+    def start_manual_centring(self, nb_click: int | None = None):
         """Do the manual centring procedure.
 
         Args:
-           nb_click: Number of clicks.
+           nb_click: Number of clicks; None: optical centring manual.n_points.
         """
         if self.current_centring_procedure is not None:
             self.log.exception("Already centring")

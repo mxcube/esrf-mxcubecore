@@ -132,6 +132,25 @@ def fit_rotation_axis(x_mm, y_mm, omegas, chi_angle=0):
     return float(dx), float(dy), float(axis_x), float(axis_y)
 
 
+def point_errors(x_mm, y_mm, omegas, fit, chi_angle=0):
+    """Distance of each point from the fitted motion.
+
+    Args:
+        x_mm, y_mm, omegas, chi_angle: as for fit_rotation_axis.
+        fit: result of fit_rotation_axis.
+
+    Returns:
+        Distance per point [mm] (array).
+    """
+    dx, dy, axis_x, axis_y = fit
+    rot = _chi_rotation(chi_angle)
+    u, v = rot @ np.array([x_mm, y_mm], dtype=float)
+    axis_u, offset = rot @ np.array([axis_x, axis_y])
+    omegas = np.asarray(omegas, dtype=float)
+    model = dx * np.sin(omegas) + dy * np.cos(omegas) + offset
+    return np.hypot(v - model, u - axis_u)
+
+
 def rotation_fit_residual(x_mm, y_mm, omegas, fit, chi_angle=0):
     """Args:
         x_mm, y_mm, omegas, chi_angle: as for fit_rotation_axis.
@@ -140,14 +159,23 @@ def rotation_fit_residual(x_mm, y_mm, omegas, fit, chi_angle=0):
     Returns:
         RMS distance of the points from the fitted motion [mm].
     """
-    dx, dy, axis_x, axis_y = fit
-    rot = _chi_rotation(chi_angle)
-    u, v = rot @ np.array([x_mm, y_mm], dtype=float)
-    _, offset = rot @ np.array([axis_x, axis_y])
-    omegas = np.asarray(omegas, dtype=float)
-    model = dx * np.sin(omegas) + dy * np.cos(omegas) + offset
-    du = u - u.mean()
-    return float(np.sqrt(np.mean((v - model) ** 2 + du**2)))
+    errors = point_errors(x_mm, y_mm, omegas, fit, chi_angle)
+    return float(np.sqrt(np.mean(errors**2)))
+
+
+def omega_step(n_points, omega_range=None):
+    """Omega step between centring points.
+
+    Args:
+        n_points: number of points.
+        omega_range: total rotation [deg]; None: evenly over 360 deg.
+
+    Returns:
+        Step [deg].
+    """
+    if omega_range is None:
+        return 360.0 / n_points
+    return omega_range / (n_points - 1)
 
 
 def centred_positions(geometry, start_positions, dx, dy, axis_x, axis_y):
