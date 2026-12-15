@@ -6,16 +6,20 @@ Runs the same routine as the KappaCalibration beamline action. Output in
     kappa_<K>_kappaPhi_<P>_zoom_<Z>_<round>/snapshot_<omega>.png
     detections.txt       ball position found in each image
     results.txt          centred translations per step
+    positions.json       all centring motor positions per step
     kappa_calibration.json   fitted axes and samples
 """
 
+import json
 import logging
 import math
+import time
 from pathlib import Path
 
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
+from mxcubecore import HardwareRepository as HWR
 from mxcubecore.HardwareObjects.KappaCalibration import (
     CalibrationPlots,
     KappaCalibrationParams,
@@ -99,12 +103,16 @@ class CalibrationWriter:
     Args:
         directory: output directory (created).
         save_images: write the images (else only the text files).
+        read_positions: returns role -> position of all motors; default
+            the sample view centring motors and the zoom.
     """
 
-    def __init__(self, directory, save_images=True):
+    def __init__(self, directory, save_images=True, read_positions=None):
         self.directory = Path(directory)
         self.save_images = save_images
+        self.read_positions = read_positions or _beamline_positions
         self.samples = []
+        self.steps = []
         self.directory.mkdir(parents=True, exist_ok=True)
         (self.directory / "detections.txt").write_text(
             "# image omega x y (px, nan: not found)\n"
@@ -136,16 +144,32 @@ class CalibrationWriter:
             rel = name.relative_to(self.directory)
             f.write(f"{rel} {omega:.3f} {x:.1f} {y:.1f}\n")
 
-    def step(self, i, kappa, phi, t, error):
+    def step(self, i, kappa, phi, t, predicted, error):
         """Record one centred step (step_hook of run_calibration).
 
         Args:
             i: step index.
             kappa, phi: angles [deg].
             t: centred (phiy, sampx, sampy) [mm].
+            predicted: predicted (phiy, sampx, sampy) [mm] or None.
             error: correction error [um] or None.
         """
         self.samples.append((kappa, phi, t))
+        self.steps.append(
+            {
+                "step": i + 1,
+                "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "kappa": kappa,
+                "phi": phi,
+                "positions": self.read_positions(),
+                "predicted": None
+                if predicted is None
+                else dict(zip(kgeo.MOTOR_ROLES, map(float, predicted), strict=True)),
+                "correction_error_um": error,
+            }
+        )
+        # Rewritten each step: a stopped run keeps its steps
+        (self.directory / "positions.json").write_text(json.dumps(self.steps, indent=2))
         err = "nan" if error is None else f"{error:.1f}"
         with (self.directory / "results.txt").open("a") as f:
             f.write(
@@ -169,6 +193,24 @@ class CalibrationWriter:
         with (self.directory / "results.txt").open("a") as f:
             f.write(f"# {summary}\n")
         log.info("Kappa calibration results in %s", self.directory)
+
+
+def _beamline_positions():
+    """Returns:
+    role -> position of the sample view centring motors, and zoom.
+    """
+    positions = {}
+    motors = getattr(HWR.beamline.sample_view, "centring_motors", {}) or {}
+    for role, cmotor in motors.items():
+        try:
+            positions[role] = float(cmotor.motor.get_value())
+        except (TypeError, ValueError, AttributeError):
+            positions[role] = None
+    zoom = getattr(HWR.beamline.diffractometer, "zoom", None)
+    if zoom is not None:
+        value = zoom.get_value()
+        positions["zoom"] = getattr(value, "name", value)
+    return positions
 
 
 def _free_name(folder, stem, suffix):
