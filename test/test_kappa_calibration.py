@@ -322,17 +322,40 @@ def test_md_waits_for_positions(monkeypatch):
     assert next(readings, None) is None
 
 
+def fake_pin_centring(diffr, corrections):
+    """Optical centring stub moving the translations by the given
+    corrections [mm] in turn; records its calls."""
+    calls = []
+
+    def centre_sample(**kwargs):
+        calls.append(kwargs)
+        pos = diffr.get_value_motors(list(TRANSLATIONS))
+        pos["sampx"] += corrections[len(calls) - 1]
+        return pos
+
+    return SimpleNamespace(loop_finder=None, centre_sample=centre_sample), calls
+
+
 def test_centre_pin_zoom_levels(diffr, monkeypatch):
-    zooms, finders = [], []
-    centring = SimpleNamespace(
-        loop_finder=None,
-        centre_sample=lambda loop_finder: finders.append(loop_finder) or {"x": 1},
-    )
+    centring, calls = fake_pin_centring(diffr, [0.05, 0.0])
     monkeypatch.setattr(
         "mxcubecore.HardwareObjects.sample_centring.get_optical_centring",
         lambda: centring,
     )
+    zooms = []
     monkeypatch.setattr(diffr, "_set_zoom", zooms.append)
-    assert diffr._centre_pin([1, 7]) == {"x": 1}
+    diffr._centre_pin([1, 7])
     assert zooms == [1, 7]
-    assert finders == ["ball", "ball"]
+    assert calls == [{"n_points": 4, "loop_finder": "ball"}] * 2
+
+
+def test_centre_pin_repeats_until_converged(diffr, monkeypatch):
+    centring, calls = fake_pin_centring(diffr, [0.05, 0.01, 0.001, 0.0])
+    monkeypatch.setattr(
+        "mxcubecore.HardwareObjects.sample_centring.get_optical_centring",
+        lambda: centring,
+    )
+    monkeypatch.setattr(diffr, "_set_zoom", lambda level: None)
+    diffr._centre_pin([1, 7])
+    # zoom 1 once; zoom 7 until below 2 um
+    assert len(calls) == 3
