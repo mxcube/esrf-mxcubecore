@@ -5,23 +5,40 @@ configured, or else to a default OpticalCentring using lucid. New code
 should use HWR.beamline.optical_centring directly.
 """
 
+import logging
+
 from mxcubecore import HardwareRepository as HWR
 from mxcubecore.utils.centring_geometry import (
     CentringGeometry,
     CentringMotor,  # noqa: F401  (re-exported)
 )
 
-# Automatic centring rounds of the default centring object (set by some
-# diffractometers)
+# Automatic centring rounds set by some diffractometers (num_centring_rounds);
+# superseded by automatic.max_rounds in optical_centring.yml
 NUM_CENTRING_ROUNDS = 1
 
 _default = None
+_warned = False
 
 
 def get_optical_centring():
-    global _default
+    """Returns:
+    HWR.beamline.optical_centring, else a default OpticalCentring.
+    """
+    global _default, _warned
     if HWR.beamline is not None and HWR.beamline.optical_centring is not None:
-        return HWR.beamline.optical_centring
+        centring = HWR.beamline.optical_centring
+        if NUM_CENTRING_ROUNDS != 1 and "max_rounds" not in getattr(
+            centring, "configured_automatic", {"max_rounds"}
+        ):
+            centring.automatic.max_rounds = int(NUM_CENTRING_ROUNDS)
+            if not _warned:
+                _warned = True
+                logging.getLogger("HWR").warning(
+                    "Diffractometer num_centring_rounds is deprecated: "
+                    "set automatic.max_rounds in optical_centring.yml"
+                )
+        return centring
     if _default is None:
         from mxcubecore.HardwareObjects.OpticalCentring import (  # noqa: PLC0415
             OpticalCentring,
@@ -29,7 +46,7 @@ def get_optical_centring():
 
         _default = OpticalCentring("optical_centring")
         _default.init()
-    _default.num_centring_rounds = NUM_CENTRING_ROUNDS
+    _default.automatic.max_rounds = int(NUM_CENTRING_ROUNDS)
     return _default
 
 
@@ -40,7 +57,7 @@ def start(
     beam_xc,
     beam_yc,
     chi_angle=0,
-    n_points=3,
+    n_points=None,
 ):
     geometry = CentringGeometry.from_motors(
         centring_motors_dict,
@@ -61,7 +78,7 @@ def start_auto(
     beam_xc,
     beam_yc,
     chi_angle=0,
-    n_points=3,
+    n_points=None,
     msg_cb=None,
     new_point_cb=None,
 ):

@@ -114,7 +114,7 @@ def assert_centred(centred_pos, motors):
 def centring():
     ho = OpticalCentring("optical_centring")
     ho.init()
-    ho.settle_time = 0
+    ho.automatic.settle_time = 0
     return ho
 
 
@@ -224,7 +224,7 @@ def test_module_interface_default(monkeypatch):
     monkeypatch.setattr(sample_centring, "NUM_CENTRING_ROUNDS", 2)
     default = sample_centring.get_optical_centring()
     assert isinstance(default, OpticalCentring)
-    assert default.num_centring_rounds == 2
+    assert default.automatic.max_rounds == 2
     assert sample_centring.get_optical_centring() is default
 
 
@@ -303,6 +303,186 @@ def test_rotation_fit_residual():
     y[1] = RADIUS * math.sin(np.radians(45) + PHASE) + AXIS_VER
     fit = fit_rotation_axis(x, y, omegas)
     assert rotation_fit_residual(x, y, omegas, fit) > 0.005
+
+
+# N point centring, settings and robustness
+
+
+class PhysicalFinder(LoopFinder):
+    """Sample that follows the translations; optional bad point and noise.
+
+    Args:
+        motors: role -> CentringMotor.
+        bad_at: omega [deg] where a wrong point is returned, or None.
+        noise: random error per point [px].
+    """
+
+    def __init__(self, motors, bad_at=None, noise=0.0, blind=()):
+        self.m = {r: c.motor for r, c in motors.items()}
+        self.bad_at = bad_at
+        self.noise = noise
+        self.blind = blind
+        self.rng = np.random.default_rng(1)
+        self.omegas = []
+
+    def find(self, image, chi_angle=0):
+        omega = self.m["omega"].get_value()
+        self.omegas.append(omega)
+        if any(lo <= omega % 360 < hi for lo, hi in self.blind):
+            return None
+        w = math.radians(omega)
+        dx = RADIUS * math.cos(PHASE) - self.m["sampx"].get_value()
+        dy = RADIUS * math.sin(PHASE) - self.m["sampy"].get_value()
+        x = BEAM[0] + PPM * (AXIS_HOR - self.m["phiy"].get_value())
+        y = BEAM[1] + PPM * (
+            dx * math.sin(w) + dy * math.cos(w) + AXIS_VER - self.m["phiz"].get_value()
+        )
+        if self.bad_at is not None and abs(omega - self.bad_at) < 1e-6:
+            y += 50
+        return x + self.rng.normal(0, self.noise), y + self.rng.normal(0, self.noise)
+
+    def find_in_image(self, image):
+        raise NotImplementedError
+
+
+def centred_ok(motors, abs_tol=1e-6):
+    m = {r: c.motor.get_value() for r, c in motors.items()}
+    assert m["sampx"] == pytest.approx(RADIUS * math.cos(PHASE), abs=abs_tol)
+    assert m["sampy"] == pytest.approx(RADIUS * math.sin(PHASE), abs=abs_tol)
+    assert m["phiy"] == pytest.approx(AXIS_HOR, abs=abs_tol)
+    assert m["phiz"] == pytest.approx(AXIS_VER, abs=abs_tol)
+
+
+def test_settings_from_configuration(monkeypatch):
+    ho = OpticalCentring("optical_centring")
+    props = {
+        "manual": {"n_points": 4, "omega_range": 270},
+        # as from XML
+        "automatic": "{'n_points': 6, 'tolerance': 2}",
+        "num_centring_rounds": 3,
+        "omega_range": 200,
+    }
+    monkeypatch.setattr(ho, "get_property", lambda k, d=None: props.get(k, d))
+    ho.init()
+    assert (ho.manual.n_points, ho.manual.omega_range) == (4, 270)
+    a = ho.automatic
+    assert (a.n_points, a.tolerance, a.max_rounds, a.omega_range) == (6, 2, 3, 200)
+    assert "max_rounds" in ho.configured_automatic
+
+
+def test_settings_defaults_and_unknown_key(monkeypatch):
+    ho = OpticalCentring("optical_centring")
+    ho.init()
+    assert (ho.manual.n_points, ho.manual.omega_range) == (3, 180)
+    assert (ho.automatic.n_points, ho.automatic.omega_range) == (3, None)
+    ho = OpticalCentring("optical_centring")
+    props = {"automatic": {"n_point": 5}}
+    monkeypatch.setattr(ho, "get_property", lambda k, d=None: props.get(k, d))
+    with pytest.raises(ValueError, match="n_point"):
+        ho.init()
+
+
+@pytest.mark.parametrize("n_points", [3, 5])
+def test_manual_n_clicks(centring, geometry, motors, n_points):
+    centring.manual.n_points = n_points
+    task = centring.start_manual(geometry)
+    omega = geometry.omega.motor
+    seen = []
+    for _ in range(n_points):
+        seen.append(omega.get_value())
+        centring.user_click(*sample_point(omega.get_value()), wait=True)
+    assert_centred(task.get(timeout=5), motors)
+    assert seen == pytest.approx([i * 180 / (n_points - 1) for i in range(n_points)])
+
+
+@pytest.mark.parametrize("n_points", [3, 5, 8])
+def test_auto_n_points_evenly_spread(centring, geometry, motors, n_points):
+    finder = PhysicalFinder(motors)
+    centring.loop_finder = finder
+    centring.automatic.n_points = n_points
+    centring.start_auto(geometry, FakeSampleView()).get(timeout=5)
+    centred_ok(motors)
+    # search image, then n_points at 360/N steps
+    step = 360 / n_points
+    assert finder.omegas[1:] == pytest.approx([i * step for i in range(n_points)])
+
+
+def test_auto_skips_lost_point(centring, geometry, motors):
+    # Not visible around 144 deg (third of 5 points), even after 2 nudges
+    centring.loop_finder = PhysicalFinder(motors, blind=[(140, 160)])
+    centring.automatic.n_points = 5
+    centring.start_auto(geometry, FakeSampleView()).get(timeout=5)
+    centred_ok(motors)
+
+
+def test_auto_too_few_points(centring, geometry, motors):
+    centring.loop_finder = PhysicalFinder(motors, blind=[(60, 300)])
+    centring.automatic.n_points = 5
+    with pytest.raises(RuntimeError, match="centring points"):
+        centring.start_auto(geometry, FakeSampleView()).get(timeout=5)
+
+
+def test_auto_rejects_bad_point(centring, geometry, motors):
+    centring.loop_finder = PhysicalFinder(motors, bad_at=144.0)
+    centring.automatic.n_points = 5
+    centring.automatic.max_point_error = 10
+    centring.start_auto(geometry, FakeSampleView()).get(timeout=5)
+    centred_ok(motors)
+
+
+def test_auto_bad_point_without_rejection(centring, geometry, motors):
+    centring.loop_finder = PhysicalFinder(motors, bad_at=144.0)
+    centring.automatic.n_points = 5
+    centring.start_auto(geometry, FakeSampleView()).get(timeout=5)
+    with pytest.raises(AssertionError):
+        centred_ok(motors, abs_tol=0.01)
+
+
+def test_auto_not_reliable(centring, geometry, motors):
+    centring.loop_finder = PhysicalFinder(motors, noise=5.0)
+    centring.automatic.n_points = 5
+    centring.automatic.max_rounds = 2
+    centring.automatic.max_residual = 1  # um
+    msgs = []
+    task = centring.start_auto(geometry, FakeSampleView(), msg_cb=msgs.append)
+    with pytest.raises(RuntimeError, match="not reliable"):
+        task.get(timeout=5)
+    assert sum("too large" in m for m in msgs) == 2
+
+
+def test_auto_rounds_until_converged(centring, geometry, motors):
+    centring.loop_finder = PhysicalFinder(motors)
+    centring.automatic.max_rounds = 3
+    centring.automatic.tolerance = 2  # um
+    msgs = []
+    task = centring.start_auto(geometry, FakeSampleView(), msg_cb=msgs.append)
+    task.get(timeout=5)
+    centred_ok(motors)
+    # second round's correction is 0: stops before the third
+    assert sum(m.startswith("Doing automatic centring") for m in msgs) == 2
+
+
+def test_settle_time_from_camera(centring, monkeypatch):
+    centring.automatic.settle_time = None
+    camera = SimpleNamespace(get_exposure_time=lambda: 0.15)
+    monkeypatch.setattr(
+        HWR, "beamline", SimpleNamespace(sample_view=SimpleNamespace(camera=camera))
+    )
+    assert centring.settle_time() == pytest.approx(0.2)
+    camera.get_exposure_time = lambda: None
+    assert centring.settle_time() == pytest.approx(0.2)
+    centring.automatic.settle_time = 0.5
+    assert centring.settle_time() == 0.5
+
+
+def test_legacy_rounds_for_configured_centring(centring, monkeypatch):
+    monkeypatch.setattr(HWR, "beamline", SimpleNamespace(optical_centring=centring))
+    monkeypatch.setattr(sample_centring, "NUM_CENTRING_ROUNDS", 3)
+    centring.configured_automatic = set()
+    assert sample_centring.get_optical_centring().automatic.max_rounds == 3
+    centring.automatic.max_rounds = 2
+    centring.configured_automatic = {"max_rounds"}
+    assert sample_centring.get_optical_centring().automatic.max_rounds == 2
 
 
 def test_centre_sample_loop_finder(monkeypatch):
