@@ -610,7 +610,15 @@ class AbstractDiffractometer(HardwareObject):
         centring = sample_centring.get_optical_centring()
         kwargs = {"n_points": n_points}
         if hasattr(centring, "loop_finder"):
-            kwargs["loop_finder"] = "ball"
+            # Own rounds and spread, whatever the automatic settings
+            kwargs.update(
+                loop_finder="ball",
+                omega_range=180,
+                max_rounds=1,
+                tolerance=None,
+                max_point_error=None,
+                max_residual=None,
+            )
         levels = list(zoom_levels) or [None]
         directions = self._kappa_directions()
         positions = None

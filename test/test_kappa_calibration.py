@@ -357,7 +357,16 @@ def test_centre_pin_zoom_levels(diffr, monkeypatch):
     monkeypatch.setattr(diffr, "_set_zoom", zooms.append)
     diffr._centre_pin([1, 7])
     assert zooms == [1, 7]
-    assert calls == [{"n_points": 4, "loop_finder": "ball"}] * 2
+    own = {
+        "n_points": 4,
+        "loop_finder": "ball",
+        "omega_range": 180,
+        "max_rounds": 1,
+        "tolerance": None,
+        "max_point_error": None,
+        "max_residual": None,
+    }
+    assert calls == [own] * 2
 
 
 def test_centre_pin_repeats_until_converged(diffr, monkeypatch):
