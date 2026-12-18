@@ -540,6 +540,7 @@ class AbstractDiffractometer(HardwareObject):
                 if callable(step_cb):
                     step_cb(i, kappa, phi, t, predicted)
             geometry = kgeo.fit_calibration(samples)
+            self._log_rings(geometry)
         finally:
             self.set_value_motors(start)
             if start_zoom is not None:
@@ -558,6 +559,21 @@ class AbstractDiffractometer(HardwareObject):
             kgeo.save_calibration(self.kappa_calibration_file, geometry, samples)
             self.log.info("Kappa calibration saved to %s", self.kappa_calibration_file)
         return geometry
+
+    def _log_rings(self, geometry):
+        """Log the ring fit per kappa (radius, phi axis tilt, centre shift)."""
+        rings = geometry.rings
+        for r in rings:
+            tilt = np.degrees(np.arccos(np.clip(r.normal @ rings[0].normal, -1, 1)))
+            shift = np.linalg.norm(r.centre - rings[0].centre) * 1000
+            self.log.info(
+                "Kappa calibration ring kappa %.1f: radius %.1f um, "
+                "phi axis tilt %.2f deg, centre shift %.1f um",
+                r.kappa,
+                r.radius * 1000,
+                tilt,
+                shift,
+            )
 
     def _kappa_calibration_target(self, samples, start, kappa, phi, directions):
         """Motor targets for the next calibration step, with the translations

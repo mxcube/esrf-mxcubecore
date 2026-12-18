@@ -14,6 +14,7 @@ The crystal is centred when X = 0, i.e. t = -g(kappa, phi, m).
 import json
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 from scipy.optimize import least_squares
@@ -58,6 +59,8 @@ class KappaGeometry:
         self.a_phi = np.asarray(a_phi, float)
         self.rms = rms
         self.residuals = residuals
+        # Stage 1 rings, if fitted
+        self.rings = []
 
     def g(self, kappa, phi, m):
         """Crystal position relative to the table reference.
@@ -149,16 +152,149 @@ def _angles(d):
     return np.arccos(np.clip(d[0], -1, 1)), np.arctan2(d[2], d[1])
 
 
+class Ring(NamedTuple):
+    """Pin positions at one kappa, fitted as a circle (g frame, mm)."""
+
+    kappa: float
+    centre: np.ndarray  # point on the phi axis
+    normal: np.ndarray  # phi axis direction (right handed with phi)
+    radius: float
+
+
+def _circle(points, phis):
+    """Plane by PCA, circle by an algebraic (Kasa) fit in it.
+
+    Args:
+        points: (n, 3) positions, n >= 3.
+        phis: phi of each point [deg], orients the normal.
+
+    Returns:
+        (centre, normal, radius).
+    """
+    c0 = points.mean(0)
+    e1, e2, n = np.linalg.svd(points - c0)[2]
+    x, y = (points - c0) @ e1, (points - c0) @ e2
+    a = np.c_[2 * x, 2 * y, np.ones_like(x)]
+    (u, v, w), *_ = np.linalg.lstsq(a, x**2 + y**2, rcond=None)
+    centre = c0 + u * e1 + v * e2
+    # Phi turns right handed about the normal
+    spin = sum(
+        np.sin(np.radians(phis[j] - phis[i]))
+        * np.cross(points[i] - centre, points[j] - centre)
+        for i in range(len(phis))
+        for j in range(i + 1, len(phis))
+    )
+    if spin @ n < 0:
+        n = -n
+    return centre, n, float(np.sqrt(max(w + u**2 + v**2, 0.0)))
+
+
+def fit_rings(samples, min_points=3):
+    """Stage 1: one circle per kappa value.
+
+    Args:
+        samples: (kappa, phi, t) tuples [deg, deg, mm].
+        min_points: points needed for a ring.
+
+    Returns:
+        Ring per kappa with enough points, by kappa.
+    """
+    rings = []
+    for kappa in sorted({k for k, _, _ in samples}):
+        sel = [(p, -np.asarray(t, float)) for k, p, t in samples if k == kappa]
+        if len(sel) < min_points:
+            continue
+        phis = np.array([p for p, _ in sel])
+        centre, normal, radius = _circle(np.array([g for _, g in sel]), phis)
+        rings.append(Ring(kappa, centre, normal, radius))
+    return rings
+
+
+def _gauge(a, d):
+    """Point on the line closest to the origin."""
+    return a - (a @ d) * d
+
+
+def fit_axes_from_rings(rings, d_kappa0=D_KAPPA0):
+    """Stage 2: kappa axis and kappa 0 phi axis from the ring axes, with the
+    known kappa angles.
+
+    Args:
+        rings: from fit_rings, >= 2.
+        d_kappa0: kappa direction tried as a start, with the ring based one.
+
+    Returns:
+        KappaGeometry (no rms).
+    """
+    if len(rings) < 2:
+        msg = "Ring fit needs >= 2 kappa values"
+        raise ValueError(msg)
+    scale = np.mean([r.radius for r in rings]) or 1.0
+
+    def unpack(x):
+        return _unit(*x[0:2]), x[4:7], _unit(*x[2:4]), x[7:10]
+
+    def residuals(x):
+        d_k, a_k, d_p, a_p = unpack(x)
+        res = []
+        for r in rings:
+            rk = rot(d_k, r.kappa)
+            q, d = a_k + rk @ (a_p - a_k), rk @ d_p
+            v = r.centre - q
+            res.append(v - (v @ d) * d)
+            res.append(scale * (d - r.normal))
+        res.append([a_k @ d_k, a_p @ d_p, 0.0])
+        return np.concatenate(res)
+
+    starts = [np.asarray(d_kappa0, float)]
+    normals = np.array([r.normal for r in rings])
+    if len(rings) >= 3:
+        # Ring normals lie on a cone about the kappa axis
+        cone = np.linalg.svd(normals - normals.mean(0))[2][2]
+        starts += [cone, -cone]
+    best = None
+    for d_k in starts:
+        d_k = d_k / np.linalg.norm(d_k)
+        first = rings[0]
+        d_p = rot(d_k, -first.kappa) @ first.normal
+        x0 = np.concatenate([_angles(d_k), _angles(d_p), first.centre, first.centre])
+        sol = least_squares(residuals, x0)
+        if best is None or sol.cost < best.cost:
+            best = sol
+    d_k, a_k, d_p, a_p = unpack(best.x)
+    return KappaGeometry(d_k, _gauge(a_k, d_k), d_p, _gauge(a_p, d_p))
+
+
+def fit_mount(geometry, samples):
+    """Mount position fitting the samples best (linear least squares).
+
+    Args:
+        geometry: KappaGeometry.
+        samples: (kappa, phi, t) tuples.
+
+    Returns:
+        Mount position m [mm].
+    """
+    a, b = [], []
+    for k, p, t in samples:
+        a.append(rot(geometry.d_kappa, k) @ rot(geometry.d_phi, p))
+        b.append(-np.asarray(t, float) - geometry.g(k, p, np.zeros(3)))
+    m, *_ = np.linalg.lstsq(np.vstack(a), np.concatenate(b), rcond=None)
+    return m
+
+
 def fit_calibration(samples, d_kappa0=D_KAPPA0, d_phi0=D_PHI0):
-    """Fit axes from centred positions of one pin.
+    """Fit axes from centred positions of one pin: ring fit (stage 1 and 2)
+    for the start, then all points together. The design start is also
+    tried; the better fit is kept.
 
     Args:
         samples: (kappa, phi, t) tuples, t the centred translation at
             (kappa, phi) [deg, deg, mm]. Needs >= 2 kappa values.
-        d_kappa0, d_phi0: initial axis directions.
+        d_kappa0, d_phi0: design axis directions (start without rings).
 
     Returns:
-        KappaGeometry, with rms and residuals set [mm].
+        KappaGeometry, with rms, residuals and rings set [mm].
     """
     samples = [(k, p, np.asarray(t, float)) for k, p, t in samples]
     if len({k for k, _, _ in samples}) < 2 or len(samples) < 5:
@@ -176,20 +312,37 @@ def fit_calibration(samples, d_kappa0=D_KAPPA0, d_phi0=D_PHI0):
         res.append([a_k @ d_k, a_p @ d_p, 0.0])
         return np.concatenate(res)
 
-    x0 = np.concatenate(
-        [
-            _angles(d_kappa0),
-            _angles(d_phi0),
-            np.zeros(3),
-            np.zeros(3),
-            -samples[0][2],
-        ]
-    )
-    sol = least_squares(residuals, x0)
+    starts = [
+        np.concatenate(
+            [_angles(d_kappa0), _angles(d_phi0), np.zeros(6), -samples[0][2]]
+        )
+    ]
+    rings = fit_rings(samples)
+    if len(rings) >= 2:
+        try:
+            geo = fit_axes_from_rings(rings, d_kappa0)
+        except (ValueError, np.linalg.LinAlgError):
+            geo = None
+        if geo is not None:
+            starts.insert(
+                0,
+                np.concatenate(
+                    [
+                        _angles(geo.d_kappa),
+                        _angles(geo.d_phi),
+                        geo.a_kappa,
+                        geo.a_phi,
+                        fit_mount(geo, samples),
+                    ]
+                ),
+            )
+    sol = min((least_squares(residuals, x0) for x0 in starts), key=lambda s: s.cost)
     d_k, a_k, d_p, a_p, _ = unpack(sol.x)
     res = sol.fun[:-3].reshape(-1, 3)
     rms = float(np.sqrt(np.mean(res**2)))
-    return KappaGeometry(d_k, a_k, d_p, a_p, rms, np.linalg.norm(res, axis=1))
+    geometry = KappaGeometry(d_k, a_k, d_p, a_p, rms, np.linalg.norm(res, axis=1))
+    geometry.rings = rings
+    return geometry
 
 
 def save_calibration(path, geometry, samples=()):
@@ -203,6 +356,15 @@ def save_calibration(path, geometry, samples=()):
     data = geometry.as_dict()
     data["date"] = time.strftime("%Y-%m-%d %H:%M:%S")
     data["samples"] = [[k, p, list(map(float, t))] for k, p, t in samples]
+    data["rings"] = [
+        {
+            "kappa": float(r.kappa),
+            "centre": r.centre.tolist(),
+            "normal": r.normal.tolist(),
+            "radius": r.radius,
+        }
+        for r in geometry.rings
+    ]
     Path(path).write_text(json.dumps(data, indent=2))
 
 

@@ -57,6 +57,47 @@ def test_fit_needs_two_kappas():
         kgeo.fit_calibration(samples)
 
 
+def _line_distance(point, a, d):
+    v = point - a
+    return np.linalg.norm(v - (v @ d) * d)
+
+
+def test_fit_rings():
+    samples = [(k, p, centred_t(k, p)) for k, p in GRID] + [(45, 0, centred_t(45, 0))]
+    rings = kgeo.fit_rings(samples)
+    # kappa 45 has a single point: no ring
+    assert [r.kappa for r in rings] == [0.0, 30.0, 60.0, 90.0]
+    radius = _line_distance(MOUNT, TRUE.a_phi, TRUE.d_phi)
+    for r in rings:
+        rk = kgeo.rot(TRUE.d_kappa, r.kappa)
+        d_p = rk @ TRUE.d_phi
+        a_p = TRUE.a_kappa + rk @ (TRUE.a_phi - TRUE.a_kappa)
+        assert r.radius == pytest.approx(radius, abs=1e-9)
+        assert r.normal == pytest.approx(d_p, abs=1e-9)
+        assert _line_distance(r.centre, a_p, d_p) == pytest.approx(0, abs=1e-9)
+
+
+def test_fit_axes_from_rings():
+    samples = [(k, p, centred_t(k, p)) for k, p in GRID]
+    geo = kgeo.fit_axes_from_rings(kgeo.fit_rings(samples))
+    assert geo.d_kappa == pytest.approx(TRUE.d_kappa, abs=1e-6)
+    assert geo.d_phi == pytest.approx(TRUE.d_phi, abs=1e-6)
+    assert _line_distance(geo.a_kappa, TRUE.a_kappa, TRUE.d_kappa) < 1e-6
+    assert _line_distance(geo.a_phi, TRUE.a_phi, TRUE.d_phi) < 1e-6
+    m = kgeo.fit_mount(geo, samples)
+    assert m == pytest.approx(MOUNT, abs=1e-6)
+
+
+def test_fit_independent_of_start():
+    # A start far from the design: the ring fit still finds the axes
+    rng = np.random.default_rng(1)
+    samples = [(k, p, centred_t(k, p) + rng.normal(0, 1e-4, 3)) for k, p in GRID]
+    fit = kgeo.fit_calibration(samples, d_kappa0=(0.0, 0.0, 1.0))
+    assert fit.rms < 2e-4
+    assert fit.d_kappa @ TRUE.d_kappa == pytest.approx(1, abs=1e-5)
+    assert len(fit.rings) == 4
+
+
 def test_corrected_translation_keeps_crystal():
     t1 = centred_t(10, 20)
     t2 = TRUE.corrected_translation(t1, 10, 20, 80, 300)
@@ -71,6 +112,17 @@ def test_save_load(tmp_path):
     for key in ("d_kappa", "a_kappa", "d_phi", "a_phi"):
         assert getattr(loaded, key) == pytest.approx(getattr(geo, key))
     assert loaded.rms == pytest.approx(1e-3)
+
+
+def test_save_rings(tmp_path):
+    path = tmp_path / "kappa.json"
+    samples = [(k, p, centred_t(k, p)) for k, p in GRID]
+    kgeo.save_calibration(path, kgeo.fit_calibration(samples), samples)
+    rings = json.loads(path.read_text())["rings"]
+    assert [r["kappa"] for r in rings] == [0.0, 30.0, 60.0, 90.0]
+    assert rings[0]["radius"] == pytest.approx(
+        _line_distance(MOUNT, TRUE.a_phi, TRUE.d_phi), abs=1e-6
+    )
 
 
 @pytest.fixture
